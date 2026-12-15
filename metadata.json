@@ -1,0 +1,6 @@
+{
+  "name": "Trợ Lý Truyền Thanh AI",
+  "description": "Phần mềm biên tập tin tức, chuyển văn bản thành giọng nói và dựng chương trình truyền thanh quân đội ứng dụng AI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

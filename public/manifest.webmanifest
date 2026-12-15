@@ -1,0 +1,23 @@
+{
+  "name": "Phần mềm Biên tập Tin Truyền thanh Nội bộ",
+  "short_name": "Biên tập Truyền thanh",
+  "description": "Ứng dụng chuyển văn bản thành giọng nói, phòng thu dựng tin truyền thanh đa rãnh, phát tin và lập lịch phát sóng.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F7F5F0",
+  "theme_color": "#8C151D",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
