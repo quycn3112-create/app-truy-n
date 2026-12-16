@@ -3,18 +3,18 @@ productName: BienTapTruyenThanh
 copyright: Copyright (c) 2026 Phan mem Bien tap Tin Truyen thanh Noi bo
 beforeBuild: ./electron/beforeBuild.cjs
 directories:
-  buildResources: build
+  buildResources: electron
   output: release
 files:
   - dist/**/*
   - electron/main.cjs
-  - build/icon.ico
+  - electron/icon.ico
   - package.json
   - "!node_modules/**/*"
 asar: false
 compression: store
 win:
-  icon: build/icon.ico
+  icon: electron/icon.ico
   signExecutable: false
   forceCodeSigning: false
   artifactName: "${productName}-${target}-${arch}.${ext}"
@@ -35,6 +35,6 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: "Bien tap Tin Truyen thanh Noi bo"
-  installerIcon: build/icon.ico
-  uninstallerIcon: build/icon.ico
+  installerIcon: electron/icon.ico
+  uninstallerIcon: electron/icon.ico
   warningsAsErrors: false

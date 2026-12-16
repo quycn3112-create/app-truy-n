@@ -4,7 +4,11 @@ const fs = require('fs');
 const path = require('path');
 
 const DIST_DIR = path.resolve(__dirname, '..', 'dist');
-const ICON_PATH = path.resolve(__dirname, '..', 'build', 'icon.ico');
+const ICON_PATH = [
+  path.resolve(__dirname, 'icon.ico'),
+  path.resolve(__dirname, '..', 'public', 'icon.ico'),
+  path.resolve(__dirname, '..', 'build', 'icon.ico'),
+].find((p) => fs.existsSync(p)) || path.resolve(__dirname, 'icon.ico');
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
