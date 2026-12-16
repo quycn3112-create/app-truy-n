@@ -456,6 +456,127 @@ async function startServer() {
     }
   });
 
+  // 3d. Proxy + Bộ nhớ đệm đĩa cục bộ cho mô hình giọng đọc AI Offline tiếng Việt (100% miễn phí)
+  const OFFLINE_TTS_MODEL_PATHS: Record<string, string> = {
+    "vi_VN-vivos-x_low": "vi/vi_VN/vivos/x_low/vi_VN-vivos-x_low.onnx",
+    "vi_VN-vais1000-medium": "vi/vi_VN/vais1000/medium/vi_VN-vais1000-medium.onnx",
+    "vi_VN-25hours_single-low": "vi/vi_VN/25hours_single/low/vi_VN-25hours_single-low.onnx",
+  };
+  const TTS_CACHE_DIR = path.resolve(process.cwd(), ".tts-cache");
+
+  app.get("/api/offline-tts/model/:modelId/:ext", async (req, res) => {
+    try {
+      const modelId = String(req.params.modelId || "").trim();
+      const ext = String(req.params.ext || "").trim().toLowerCase();
+      const relOnnxPath = OFFLINE_TTS_MODEL_PATHS[modelId];
+      if (!relOnnxPath || (ext !== "onnx" && ext !== "json")) {
+        res.status(404).json({ error: "Không tìm thấy mô hình giọng đọc Offline yêu cầu." });
+        return;
+      }
+
+      const fileName = ext === "onnx" ? `${modelId}.onnx` : `${modelId}.onnx.json`;
+      const localPath = path.join(TTS_CACHE_DIR, fileName);
+      const contentType = ext === "json" ? "application/json; charset=utf-8" : "application/octet-stream";
+
+      // Nếu đã lưu sẵn trên ổ đĩa cục bộ -> phục vụ ngay lập tức (Offline 100%, không cần Internet)
+      if (fs.existsSync(localPath)) {
+        const stat = fs.statSync(localPath);
+        if (stat.size > 0) {
+          res.setHeader("Content-Type", contentType);
+          res.setHeader("Content-Length", String(stat.size));
+          res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+          res.setHeader("X-TTS-Cache", "DISK-HIT");
+          fs.createReadStream(localPath).pipe(res);
+          return;
+        }
+      }
+
+      const hfBase = "https://huggingface.co/diffusionstudio/piper-voices/resolve/main";
+      const upstreamUrl = ext === "onnx" ? `${hfBase}/${relOnnxPath}` : `${hfBase}/${relOnnxPath}.json`;
+      const upstream = await fetch(upstreamUrl, {
+        headers: { "User-Agent": "TroLyTruyenThanh-OfflineTTS/1.0" },
+      });
+      if (!upstream.ok) {
+        res.status(502).json({
+          error: `Không thể tải mô hình giọng đọc (${upstream.status}). Nếu đang mất mạng, hãy dùng giọng đã lưu sẵn trên máy hoặc chế độ Giọng thiết bị Offline.`,
+        });
+        return;
+      }
+
+      const contentLen = upstream.headers.get("content-length");
+      res.setHeader("Content-Type", contentType);
+      if (contentLen) res.setHeader("Content-Length", contentLen);
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      res.setHeader("X-TTS-Cache", "STREAM");
+
+      let tmpPath: string | null = null;
+      let fileStream: fs.WriteStream | null = null;
+      try {
+        fs.mkdirSync(TTS_CACHE_DIR, { recursive: true });
+        tmpPath = `${localPath}.${Date.now()}.tmp`;
+        fileStream = fs.createWriteStream(tmpPath);
+      } catch {
+        tmpPath = null;
+        fileStream = null;
+      }
+
+      if (upstream.body) {
+        const reader = upstream.body.getReader();
+        let ok = true;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              const chunk = Buffer.from(value);
+              if (fileStream) fileStream.write(chunk);
+              if (!res.write(chunk)) {
+                await new Promise<void>((resolve) => res.once("drain", resolve));
+              }
+            }
+          }
+        } catch {
+          ok = false;
+        } finally {
+          if (fileStream) {
+            await new Promise<void>((resolve) => fileStream!.end(() => resolve()));
+            if (ok && tmpPath && fs.existsSync(tmpPath)) {
+              try {
+                fs.renameSync(tmpPath, localPath);
+              } catch {
+                // ignore rename race
+              }
+            } else if (tmpPath && fs.existsSync(tmpPath)) {
+              try {
+                fs.unlinkSync(tmpPath);
+              } catch {
+                // ignore
+              }
+            }
+          }
+          res.end();
+        }
+        return;
+      }
+
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (fileStream && tmpPath) {
+        fileStream.end(buf, () => {
+          try {
+            fs.renameSync(tmpPath!, localPath);
+          } catch {
+            // ignore
+          }
+        });
+      }
+      res.send(buf);
+    } catch (err) {
+      res.status(502).json({
+        error: `Lỗi tải mô hình giọng đọc Offline: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
   // 4. API liệt kê mã nguồn Desktop Python PySide6
   app.get("/api/desktop-project/files", (_req, res) => {
     const textFiles = collectPythonProjectFiles(PYTHON_PROJECT_DIR, PYTHON_PROJECT_DIR)

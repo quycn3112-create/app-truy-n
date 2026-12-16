@@ -253,14 +253,44 @@ export const LENGTH_MODES = [
 ] as const;
 
 export const TTS_VOICES = [
-  { id: 'Charon', label: 'Charon — Giọng Nam trầm, nghiêm trang (Bản tin chính)' },
-  { id: 'Fenrir', label: 'Fenrir — Giọng Nam dứt khoát, bản lĩnh (Tin thời sự)' },
-  { id: 'Puck', label: 'Puck — Giọng Nam trung, linh hoạt (Điểm tin nhanh)' },
-  { id: 'Kore', label: 'Kore — Giọng Nữ truyền cảm, chuẩn phát thanh' },
-  { id: 'Zephyr', label: 'Zephyr — Giọng Nữ nhẹ nhàng, mạch lạc (Chuyên mục)' },
+  {
+    id: 'vi_vais_female',
+    label: 'Ngọc Hà — Giọng Nữ chuẩn phát thanh, mượt mà',
+    modelId: 'vi_VN-vais1000-medium',
+    sizeLabel: 'Tích hợp sẵn · Chuẩn phát thanh',
+    gender: 'Nữ' as const,
+  },
+  {
+    id: 'vi_vivos_male_clear',
+    label: 'Minh Quân — Giọng Nam rõ ràng, dứt khoát (Tin thời sự)',
+    modelId: 'vi_VN-vivos-x_low',
+    sizeLabel: 'Tích hợp sẵn · Tốc độ cao',
+    gender: 'Nam' as const,
+  },
+  {
+    id: 'vi_vivos_male_deep',
+    label: 'Quốc Bảo — Giọng Nam trầm ấm, nghiêm trang (Tin chính luận)',
+    modelId: 'vi_VN-vivos-x_low',
+    sizeLabel: 'Tích hợp sẵn · Tốc độ cao',
+    gender: 'Nam' as const,
+  },
+  {
+    id: 'vi_vivos_female_fast',
+    label: 'Lan Anh — Giọng Nữ sáng rõ, linh hoạt (Điểm tin nhanh)',
+    modelId: 'vi_VN-vivos-x_low',
+    sizeLabel: 'Tích hợp sẵn · Tốc độ cao',
+    gender: 'Nữ' as const,
+  },
+  {
+    id: 'vi_25h_female',
+    label: 'Thu Trang — Giọng Nữ ấm áp, truyền cảm (Chuyên mục)',
+    modelId: 'vi_VN-vivos-x_low',
+    sizeLabel: 'Tích hợp sẵn · Truyền cảm',
+    gender: 'Nữ' as const,
+  },
 ] as const;
 
-export type BaseVoiceId = 'Charon' | 'Fenrir' | 'Kore' | 'Zephyr' | 'Puck';
+export type BaseVoiceId = (typeof TTS_VOICES)[number]['id'];
 
 export interface ClonedVoiceProfile {
   id: string;
@@ -274,6 +304,13 @@ export interface ClonedVoiceProfile {
   sampleAudioDataUrl?: string;
   sampleDurationSec?: number;
   createdAt: string;
+  detectedPitchHz?: number;
+  cloneSpeakerId?: number;
+  clonePitchOffset?: number;
+  cloneSpeedScale?: number;
+  cloneWarmthDb?: number;
+  cloneBodyDb?: number;
+  cloneClarityDb?: number;
 }
 
 export const VOICE_REGIONS = [

@@ -1,17 +1,25 @@
 {
-  "name": "react-example",
+  "name": "bien-tap-truyen-thanh",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "Phần mềm Biên tập Tin Truyền thanh Nội bộ",
+  "author": "Bien tap Tin Truyen thanh Noi bo",
   "type": "module",
+  "main": "electron/main.cjs",
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "clean": "rm -rf dist release server.js",
+    "lint": "tsc --noEmit",
+    "electron:dev": "electron .",
+    "build:exe": "vite build && electron-builder --win portable --x64",
+    "build:installer": "vite build && electron-builder --win nsis --x64",
+    "build:exe:all": "vite build && electron-builder --win portable nsis --x64"
   },
   "dependencies": {
+    "@diffusionstudio/vits-web": "^1.0.3",
     "@google/genai": "^3.8.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
@@ -26,14 +34,16 @@
     "vite": "^8.3.0"
   },
   "devDependencies": {
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "typescript": "^7.0.2"
   }
 }

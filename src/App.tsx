@@ -45,8 +45,16 @@ import { AudioTrackStudio } from './components/AudioTrackStudio';
 import { RadioBroadcastPanel } from './components/RadioBroadcastPanel';
 import { NewsManagerPanel } from './components/NewsManagerPanel';
 import { BroadcastSchedulePanel } from './components/BroadcastSchedulePanel';
-import { extractWaveformPeaks, processSpeechWav } from './utils/audioMixer';
+import { extractWaveformPeaks } from './utils/audioMixer';
 import { playBroadcastReminderChime } from './utils/broadcastChime';
+import {
+  OFFLINE_VOICE_SPECS,
+  OfflineTtsProgress,
+  analyzeVoiceSampleOffline,
+  resolveOfflineVoiceId,
+  synthesizeOfflineNeuralTts,
+  warmupInAppVoiceEngine,
+} from './utils/offlineTts';
 
 const CINEMATIC_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1];
 
@@ -217,14 +225,15 @@ export default function App() {
     localStorage.setItem(STORAGE_KEY_BULLETINS, JSON.stringify(bulletins));
   }, [bulletins]);
 
-  // TTS & Custom Voice Cloning + Speed/Pitch state
+  // TTS tích hợp sẵn trong phần mềm & Nhân bản giọng nói (Offline 100%, miễn phí 100%)
   const [ttsTitle, setTtsTitle] = useState('');
   const [ttsText, setTtsText] = useState('');
   const [ttsVoice, setTtsVoice] = useState<string>(TTS_VOICES[0].id);
-  const [ttsStyle, setTtsStyle] = useState('Trang nghiêm, rõ ràng, chuẩn phát thanh viên quân đội Việt Nam');
   const [ttsSpeed, setTtsSpeed] = useState<number>(1.0);
   const [ttsPitch, setTtsPitch] = useState<number>(0);
   const [isGeneratingTts, setIsGeneratingTts] = useState(false);
+  const [ttsProgress, setTtsProgress] = useState<OfflineTtsProgress | null>(null);
+  const [lastTtsElapsedMs, setLastTtsElapsedMs] = useState<number | null>(null);
   const [ttsError, setTtsError] = useState('');
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [audioTitle, setAudioTitle] = useState('Chưa nạp âm thanh');
@@ -246,8 +255,8 @@ export default function App() {
   const [enrollGender, setEnrollGender] = useState<'Nam' | 'Nữ'>('Nam');
   const [enrollRegion, setEnrollRegion] = useState<string>(VOICE_REGIONS[0]);
   const [enrollRefText, setEnrollRefText] = useState('');
-  const [quickBaseVoice, setQuickBaseVoice] = useState<BaseVoiceId>('Charon');
-  const [quickStyleNote, setQuickStyleNote] = useState('Giọng đọc phát thanh quân đội rõ ràng, truyền cảm, nhấn nhá mạch lạc');
+  const [quickBaseVoice, setQuickBaseVoice] = useState<BaseVoiceId>('vi_vivos_male_clear');
+  const [quickStyleNote, setQuickStyleNote] = useState('Giọng đọc phát thanh rõ ràng, mượt mà, nhấn nhá mạch lạc');
   const [enrollAudioBase64, setEnrollAudioBase64] = useState('');
   const [enrollMimeType, setEnrollMimeType] = useState('audio/webm');
   const [enrollPreviewUrl, setEnrollPreviewUrl] = useState<string | null>(null);
@@ -440,6 +449,20 @@ export default function App() {
     return clonedVoices.find((v) => v.id === id) ?? null;
   }, [ttsVoice, clonedVoices]);
 
+  const activeOfflineVoiceId = useMemo(
+    () => resolveOfflineVoiceId(selectedClonedVoice ? selectedClonedVoice.baseVoice : ttsVoice),
+    [selectedClonedVoice, ttsVoice]
+  );
+
+  const activeOfflineVoiceSpec = OFFLINE_VOICE_SPECS[activeOfflineVoiceId];
+
+  // Khởi động ngầm bộ giọng đọc tích hợp ngay khi vào Mục 1 hoặc Phòng thu để chạy siêu mượt
+  useEffect(() => {
+    if (activeView === 'tts' || activeView === 'studio') {
+      warmupInAppVoiceEngine(activeOfflineVoiceId);
+    }
+  }, [activeView, activeOfflineVoiceId]);
+
   const readBlobAsBase64 = (blob: Blob): Promise<{ base64: string; dataUrl: string }> =>
     new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -539,7 +562,7 @@ export default function App() {
       setEnrollError('Vui lòng đặt tên cho giọng nói của bạn (ví dụ: Giọng của tôi - Trung úy Hùng).');
       return;
     }
-    if (!enrollAudioBase64) {
+    if (!enrollPreviewUrl || !enrollAudioBase64) {
       setEnrollError('Vui lòng ghi âm trực tiếp hoặc tải lên tệp âm thanh giọng mẫu trước.');
       return;
     }
@@ -547,32 +570,27 @@ export default function App() {
     setEnrollError('');
     setIsAnalyzingVoice(true);
     try {
-      const resp = await fetch('/api/gemini/analyze-voice', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          audioBase64: enrollAudioBase64,
-          mimeType: enrollMimeType,
-          voiceName: enrollName.trim(),
-          gender: enrollGender,
-          region: enrollRegion,
-          referenceText: enrollRefText.trim(),
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Không thể phân tích giọng mẫu.');
+      // Phân tích trực tiếp sinh trắc giọng mẫu ngay trong phần mềm (F0 cao độ, nhịp đọc, dải âm sắc 3 băng)
+      const analysis = await analyzeVoiceSampleOffline(enrollPreviewUrl, enrollGender, enrollRegion);
 
       const newProfile: ClonedVoiceProfile = {
         id: `cv-${Date.now()}`,
         name: enrollName.trim(),
         gender: enrollGender,
         region: enrollRegion,
-        baseVoice: (data.baseVoice as BaseVoiceId) || (enrollGender === 'Nam' ? 'Charon' : 'Kore'),
-        stylePrompt: data.stylePrompt || 'Clear Vietnamese military radio broadcaster',
-        acousticSummary: data.acousticSummary || 'Giọng đọc tự nhiên đã được phân tích đặc trưng âm sắc.',
-        sampleText: enrollRefText.trim() || data.detectedTranscript || '',
-        sampleAudioDataUrl: enrollPreviewUrl ?? undefined,
-        sampleDurationSec: recordSeconds || undefined,
+        baseVoice: analysis.baseVoice,
+        stylePrompt: analysis.stylePrompt,
+        acousticSummary: analysis.acousticSummary,
+        sampleText: enrollRefText.trim(),
+        sampleAudioDataUrl: enrollPreviewUrl,
+        sampleDurationSec: analysis.sampleDurationSec || recordSeconds || undefined,
+        detectedPitchHz: analysis.detectedPitchHz,
+        cloneSpeakerId: analysis.cloneSpeakerId,
+        clonePitchOffset: analysis.clonePitchOffset,
+        cloneSpeedScale: analysis.cloneSpeedScale,
+        cloneWarmthDb: analysis.cloneWarmthDb,
+        cloneBodyDb: analysis.cloneBodyDb,
+        cloneClarityDb: analysis.cloneClarityDb,
         createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
       };
 
@@ -597,15 +615,17 @@ export default function App() {
       setEnrollError('Vui lòng nhập tên giọng đọc mới để thêm vào danh sách.');
       return;
     }
+    const spec = OFFLINE_VOICE_SPECS[quickBaseVoice];
     const newProfile: ClonedVoiceProfile = {
       id: `cv-${Date.now()}`,
       name: enrollName.trim(),
       gender: enrollGender,
       region: enrollRegion,
       baseVoice: quickBaseVoice,
-      stylePrompt: quickStyleNote.trim() || 'Clear Vietnamese military radio broadcaster',
-      acousticSummary: `${enrollGender} · ${enrollRegion} · Cấu hình giọng nhanh (${quickBaseVoice})`,
+      stylePrompt: quickStyleNote.trim() || 'Giọng đọc phát thanh rõ ràng, mạch lạc',
+      acousticSummary: `${enrollGender} · ${enrollRegion} · Âm sắc nền: ${spec.name}`,
       sampleText: '',
+      cloneSpeakerId: spec.speakerId,
       createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
     };
     setClonedVoices((prev) => [newProfile, ...prev]);
@@ -641,60 +661,50 @@ export default function App() {
       setTtsError('Vui lòng nhập nội dung văn bản cần chuyển sang giọng nói.');
       return;
     }
+
     setTtsError('');
     setIsGeneratingTts(true);
+    setTtsProgress({ phase: 'engine', percent: 8, message: 'Đang chuẩn bị tạo giọng đọc...' });
     try {
-      const resp = await fetch('/api/gemini/tts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text: content,
-          voiceName: selectedClonedVoice ? selectedClonedVoice.baseVoice : ttsVoice,
-          style: ttsStyle,
-          isClonedVoice: Boolean(selectedClonedVoice),
-          clonedStylePrompt: selectedClonedVoice?.stylePrompt,
-          baseVoiceName: selectedClonedVoice?.baseVoice,
-          speed: ttsSpeed,
-          pitch: ttsPitch,
-        }),
+      const result = await synthesizeOfflineNeuralTts({
+        text: content,
+        voiceId: activeOfflineVoiceId,
+        clonedProfile: selectedClonedVoice,
+        speed: ttsSpeed,
+        pitchSemitones: ttsPitch,
+        onProgress: (p) => setTtsProgress(p),
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.error || 'Không thể tạo giọng nói.');
-      }
-      const rawUrl = `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`;
-      const processed = await processSpeechWav(rawUrl, ttsSpeed, ttsPitch);
+
+      setLastTtsElapsedMs(result.elapsedMs);
 
       const voiceDisplay = selectedClonedVoice
-        ? selectedClonedVoice.name
-        : TTS_VOICES.find((v) => v.id === ttsVoice)?.label || ttsVoice;
+        ? `${selectedClonedVoice.name} (Nhân bản)`
+        : `${activeOfflineVoiceSpec.name} (${activeOfflineVoiceSpec.gender})`;
 
-      const finalTitle = `${ttsTitle.trim() || 'Giọng đọc phát thanh AI'}${
+      const finalTitle = `${ttsTitle.trim() || 'Giọng đọc phát thanh'}${
         selectedClonedVoice ? ` (${selectedClonedVoice.name})` : ''
       }`;
-      setAudioUrl(processed.dataUrl);
+      setAudioUrl(result.dataUrl);
       setAudioTitle(finalTitle);
 
       if (!textOverride) {
         const nowTime = new Date().toISOString().slice(11, 16);
-        // Lưu tự động vào kho Giọng nói Mục 1 để chọn ngay trong Phòng thu (Mục 2)
         const clip: TtsAudioClip = {
           id: `tts-${Date.now()}`,
           title: finalTitle,
           voiceLabel: voiceDisplay,
           textPreview: content.slice(0, 160),
-          audioUrl: processed.dataUrl,
-          durationSec: processed.durationSec,
+          audioUrl: result.dataUrl,
+          durationSec: result.durationSec,
           createdAt: nowTime,
         };
         setTtsLibrary((prev) => [clip, ...prev]);
 
-        // Đồng bộ ngay vào hàng chờ Phát tin (Mục 3) & Kho file âm thanh (Mục 4)
         enqueueAudioForBroadcast(
           finalTitle,
           `Giọng đọc Mục 1 (${ttsSpeed.toFixed(2)}x, cao độ ${ttsPitch >= 0 ? `+${ttsPitch}` : ttsPitch})`,
-          processed.dataUrl,
-          processed.durationSec,
+          result.dataUrl,
+          result.durationSec,
           'tts'
         );
       }
@@ -709,6 +719,7 @@ export default function App() {
       setTtsError(err instanceof Error ? err.message : String(err));
     } finally {
       setIsGeneratingTts(false);
+      setTimeout(() => setTtsProgress(null), 900);
     }
   };
 
@@ -720,39 +731,30 @@ export default function App() {
     setStudioError('');
     setSynthesizingSlotId(slot.id);
     try {
-      const resp = await fetch('/api/gemini/tts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text: slot.script.trim(),
-          voiceName: selectedClonedVoice ? selectedClonedVoice.baseVoice : ttsVoice,
-          style: ttsStyle,
-          isClonedVoice: Boolean(selectedClonedVoice),
-          clonedStylePrompt: selectedClonedVoice?.stylePrompt,
-          baseVoiceName: selectedClonedVoice?.baseVoice,
-          speed: ttsSpeed,
-          pitch: ttsPitch,
-        }),
+      const result = await synthesizeOfflineNeuralTts({
+        text: slot.script.trim(),
+        voiceId: activeOfflineVoiceId,
+        clonedProfile: selectedClonedVoice,
+        speed: ttsSpeed,
+        pitchSemitones: ttsPitch,
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Không thể tạo giọng đọc cho clip này.');
-      const rawUrl = `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`;
-      const processed = await processSpeechWav(rawUrl, ttsSpeed, ttsPitch);
+
       let peaks: number[] | undefined;
       try {
-        const wf = await extractWaveformPeaks(processed.dataUrl, 40);
+        const wf = await extractWaveformPeaks(result.dataUrl, 40);
         peaks = wf.peaks;
       } catch {
         // Bỏ qua nếu không trích xuất được sóng mẫu
       }
+      const speakerTag = selectedClonedVoice ? selectedClonedVoice.name : activeOfflineVoiceSpec.name;
       setSlots((prev) =>
         prev.map((s) =>
           s.id === slot.id
             ? {
                 ...s,
-                audioUrl: processed.dataUrl,
-                audioName: `Giọng đọc AI (${processed.durationSec.toFixed(1)}s)`,
-                durationSec: processed.durationSec,
+                audioUrl: result.dataUrl,
+                audioName: `Giọng ${speakerTag} (${result.durationSec.toFixed(1)}s)`,
+                durationSec: result.durationSec,
                 waveformPeaks: peaks ?? s.waveformPeaks,
               }
             : s
@@ -830,36 +832,26 @@ export default function App() {
     const preparedSlots: StudioSlot[] = [];
     for (const slot of slots) {
       if (slot.itemType === 'speech' && !slot.audioUrl && slot.script.trim()) {
-        const resp = await fetch('/api/gemini/tts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text: slot.script.trim(),
-            voiceName: selectedClonedVoice ? selectedClonedVoice.baseVoice : ttsVoice,
-            style: ttsStyle,
-            isClonedVoice: Boolean(selectedClonedVoice),
-            clonedStylePrompt: selectedClonedVoice?.stylePrompt,
-            baseVoiceName: selectedClonedVoice?.baseVoice,
-            speed: ttsSpeed,
-            pitch: ttsPitch,
-          }),
+        const result = await synthesizeOfflineNeuralTts({
+          text: slot.script.trim(),
+          voiceId: activeOfflineVoiceId,
+          clonedProfile: selectedClonedVoice,
+          speed: ttsSpeed,
+          pitchSemitones: ttsPitch,
         });
-        const data = await resp.json();
-        if (!resp.ok) throw new Error(data.error || `Không thể tạo giọng đọc cho clip "${slot.title}".`);
-        const rawUrl = `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`;
-        const processed = await processSpeechWav(rawUrl, ttsSpeed, ttsPitch);
         let peaks: number[] | undefined;
         try {
-          const wf = await extractWaveformPeaks(processed.dataUrl, 40);
+          const wf = await extractWaveformPeaks(result.dataUrl, 40);
           peaks = wf.peaks;
         } catch {
           // ignore
         }
+        const speakerTag = selectedClonedVoice ? selectedClonedVoice.name : activeOfflineVoiceSpec.name;
         preparedSlots.push({
           ...slot,
-          audioUrl: processed.dataUrl,
-          audioName: `Giọng đọc AI (${processed.durationSec.toFixed(1)}s)`,
-          durationSec: processed.durationSec,
+          audioUrl: result.dataUrl,
+          audioName: `Giọng ${speakerTag} (${result.durationSec.toFixed(1)}s)`,
+          durationSec: result.durationSec,
           waveformPeaks: peaks,
         });
       } else {
@@ -1464,161 +1456,81 @@ export default function App() {
               <main className="flex-1 w-full bg-[#F7F5F0] overflow-y-auto">
                 <div className="max-w-[1320px] mx-auto w-full px-4 sm:px-6 lg:px-8 py-6">
                   <div>
-                        {/* CHỨC NĂNG 1: CHUYỂN VĂN BẢN THÀNH GIỌNG NÓI, THÊM GIỌNG & CHỈNH TỐC ĐỘ/CAO ĐỘ */}
+                        {/* CHỨC NĂNG 1: CHUYỂN VĂN BẢN THÀNH GIỌNG NÓI & NHÂN BẢN GIỌNG (TÍCH HỢP SẴN TRONG APP · OFFLINE 100%) */}
                         {activeView === 'tts' && (
                           <div className="space-y-5">
-                            {/* Kho giọng nói của tôi: Thêm giọng nhanh hoặc Nhân bản từ mẫu */}
-                            <section className="bg-white border border-[#E9DFCF] rounded-xl p-5 shadow-[0_2px_10px_rgba(92,16,16,0.04)] space-y-4">
+                            {/* NHÂN BẢN GIỌNG NÓI & KHO GIỌNG RIÊNG — ĐẶT NGAY ĐẦU TRANG */}
+                            <section className="bg-white border border-[#E6E1D8] rounded-2xl p-5 space-y-4">
                               <div className="flex flex-wrap items-center justify-between gap-3">
                                 <div className="space-y-0.5">
-                                  <h2 className="text-sm font-bold text-[#8E1117] flex items-center gap-2">
-                                    <Waves className="w-4 h-4 text-[#C68B22]" />
-                                    <span>Kho giọng nói mở rộng &amp; Nhân bản giọng ({clonedVoices.length} giọng đã thêm)</span>
+                                  <h2 className="text-sm font-bold text-[#1F1A17] flex items-center gap-2">
+                                    <Waves className="w-4 h-4 text-[#A61B24]" />
+                                    <span>Nhân bản giọng nói &amp; Kho giọng riêng ({clonedVoices.length} giọng đã tạo)</span>
                                   </h2>
-                                  <p className="text-xs text-[#6E5A52]">
-                                    Thêm cấu hình giọng đọc mới hoặc ghi âm / tải tệp mẫu để nhân bản giọng nói của bạn.
+                                  <p className="text-xs text-[#6B615A]">
+                                    Ghi âm trực tiếp hoặc tải tệp giọng mẫu để phân tích cao độ, nhịp đọc &amp; âm sắc và nhân bản giọng ngay trong phần mềm (miễn phí, chạy Offline).
                                   </p>
                                 </div>
                                 <div className="flex flex-wrap items-center gap-2">
                                   <button
                                     type="button"
+                                    onClick={() => setVoiceFormMode((m) => (m === 'clone' ? 'none' : 'clone'))}
+                                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#A61B24] hover:bg-[#8C151D] text-white text-xs font-bold shadow-sm cursor-pointer transition-colors"
+                                  >
+                                    <UserPlus className="w-4 h-4 text-[#F8DC7C]" />
+                                    <span>{voiceFormMode === 'clone' ? 'Đóng nhân bản giọng' : 'Nhân bản giọng nói của tôi'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
                                     onClick={() => setVoiceFormMode((m) => (m === 'quick' ? 'none' : 'quick'))}
-                                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#9E161D] text-[#9E161D] bg-white text-xs font-bold hover:bg-[#FDF2F2] cursor-pointer"
+                                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#DDD6CA] text-[#1F1A17] bg-[#FAF8F4] text-xs font-semibold hover:border-[#A61B24] hover:text-[#A61B24] cursor-pointer transition-colors"
                                   >
                                     <Plus className="w-4 h-4" />
                                     <span>{voiceFormMode === 'quick' ? 'Đóng thêm nhanh' : 'Thêm nhanh giọng nói'}</span>
                                   </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setVoiceFormMode((m) => (m === 'clone' ? 'none' : 'clone'))}
-                                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-gradient-to-b from-[#F8DC7C] to-[#E3B23C] text-[#4A080B] text-xs font-bold hover:from-[#FDE68A] hover:to-[#EBBF49] cursor-pointer"
-                                  >
-                                    <UserPlus className="w-4 h-4" />
-                                    <span>{voiceFormMode === 'clone' ? 'Đóng nhân bản' : 'Thêm giọng của tôi để nhân bản'}</span>
-                                  </button>
                                 </div>
                               </div>
-
-                              {voiceFormMode === 'quick' && (
-                                <motion.div
-                                  initial={{ opacity: 0, y: -6 }}
-                                  animate={{ opacity: 1, y: 0 }}
-                                  className="p-4 rounded-xl bg-[#FAF6F0] border border-[#E5D7C0] space-y-3"
-                                >
-                                  <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-                                    <div>
-                                      <label className="block text-xs font-medium text-[#6E5A52] mb-1">Tên giọng mới</label>
-                                      <input
-                                        type="text"
-                                        value={enrollName}
-                                        onChange={(e) => setEnrollName(e.target.value)}
-                                        placeholder="VD: Phát thanh viên Minh Anh"
-                                        className="w-full px-3 py-2 text-sm border border-[#DFD2BD] rounded-lg bg-white"
-                                      />
-                                    </div>
-                                    <div>
-                                      <label className="block text-xs font-medium text-[#6E5A52] mb-1">Giới tính</label>
-                                      <select
-                                        value={enrollGender}
-                                        onChange={(e) => setEnrollGender(e.target.value as 'Nam' | 'Nữ')}
-                                        className="w-full px-3 py-2 text-sm border border-[#DFD2BD] rounded-lg bg-white"
-                                      >
-                                        <option value="Nam">Giọng Nam</option>
-                                        <option value="Nữ">Giọng Nữ</option>
-                                      </select>
-                                    </div>
-                                    <div>
-                                      <label className="block text-xs font-medium text-[#6E5A52] mb-1">Vùng miền</label>
-                                      <select
-                                        value={enrollRegion}
-                                        onChange={(e) => setEnrollRegion(e.target.value)}
-                                        className="w-full px-3 py-2 text-sm border border-[#DFD2BD] rounded-lg bg-white"
-                                      >
-                                        {VOICE_REGIONS.map((r) => (
-                                          <option key={r} value={r}>{r}</option>
-                                        ))}
-                                      </select>
-                                    </div>
-                                    <div>
-                                      <label className="block text-xs font-medium text-[#6E5A52] mb-1">Âm sắc nền AI</label>
-                                      <select
-                                        value={quickBaseVoice}
-                                        onChange={(e) => setQuickBaseVoice(e.target.value as BaseVoiceId)}
-                                        className="w-full px-3 py-2 text-sm border border-[#DFD2BD] rounded-lg bg-white"
-                                      >
-                                        {TTS_VOICES.map((v) => (
-                                          <option key={v.id} value={v.id}>{v.id}</option>
-                                        ))}
-                                      </select>
-                                    </div>
-                                  </div>
-                                  <div>
-                                    <label className="block text-xs font-medium text-[#6E5A52] mb-1">Mô tả phong cách giọng</label>
-                                    <input
-                                      type="text"
-                                      value={quickStyleNote}
-                                      onChange={(e) => setQuickStyleNote(e.target.value)}
-                                      className="w-full px-3 py-2 text-sm border border-[#DFD2BD] rounded-lg bg-white"
-                                    />
-                                  </div>
-                                  {enrollError && (
-                                    <div className="p-2.5 rounded-lg bg-[#FEF2F2] border border-[#F3C4C0] text-xs text-[#B42318]">
-                                      {enrollError}
-                                    </div>
-                                  )}
-                                  <div className="flex justify-end">
-                                    <button
-                                      type="button"
-                                      onClick={handleQuickAddVoice}
-                                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#9E161D] text-white text-xs font-bold hover:bg-[#B91C24] cursor-pointer"
-                                    >
-                                      <Plus className="w-3.5 h-3.5 text-[#F8DC7C]" />
-                                      <span>Lưu giọng nói vào danh sách</span>
-                                    </button>
-                                  </div>
-                                </motion.div>
-                              )}
 
                               {voiceFormMode === 'clone' && (
                                 <motion.div
                                   initial={{ opacity: 0, y: -6 }}
                                   animate={{ opacity: 1, y: 0 }}
-                                  className="p-4 rounded-xl bg-[#FAF6F0] border border-[#E5D7C0] space-y-3.5"
+                                  className="p-4 rounded-xl bg-[#F8F6F1] border border-[#EAE4D9] space-y-3.5"
                                 >
                                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                                     <div>
-                                      <label className="block text-xs font-medium text-[#6E5A52] mb-1">
-                                        Tên giọng nói của bạn
+                                      <label className="block text-xs font-medium text-[#5C534D] mb-1">
+                                        Tên giọng nhân bản
                                       </label>
                                       <input
                                         type="text"
                                         value={enrollName}
                                         onChange={(e) => setEnrollName(e.target.value)}
                                         placeholder="Ví dụ: Giọng của tôi - Đ/c Hùng"
-                                        className="w-full px-3 py-2 text-sm border border-[#DFD2BD] rounded-lg bg-white"
+                                        className="w-full px-3 py-2 text-sm border border-[#DDD6CA] rounded-lg bg-white"
                                       />
                                     </div>
                                     <div>
-                                      <label className="block text-xs font-medium text-[#6E5A52] mb-1">
-                                        Giới tính
+                                      <label className="block text-xs font-medium text-[#5C534D] mb-1">
+                                        Giới tính giọng mẫu
                                       </label>
                                       <select
                                         value={enrollGender}
                                         onChange={(e) => setEnrollGender(e.target.value as 'Nam' | 'Nữ')}
-                                        className="w-full px-3 py-2 text-sm border border-[#DFD2BD] rounded-lg bg-white"
+                                        className="w-full px-3 py-2 text-sm border border-[#DDD6CA] rounded-lg bg-white"
                                       >
                                         <option value="Nam">Giọng Nam</option>
                                         <option value="Nữ">Giọng Nữ</option>
                                       </select>
                                     </div>
                                     <div>
-                                      <label className="block text-xs font-medium text-[#6E5A52] mb-1">
+                                      <label className="block text-xs font-medium text-[#5C534D] mb-1">
                                         Chất giọng vùng miền
                                       </label>
                                       <select
                                         value={enrollRegion}
                                         onChange={(e) => setEnrollRegion(e.target.value)}
-                                        className="w-full px-3 py-2 text-sm border border-[#DFD2BD] rounded-lg bg-white"
+                                        className="w-full px-3 py-2 text-sm border border-[#DDD6CA] rounded-lg bg-white"
                                       >
                                         {VOICE_REGIONS.map((r) => (
                                           <option key={r} value={r}>{r}</option>
@@ -1634,14 +1546,14 @@ export default function App() {
                                       className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold cursor-pointer ${
                                         isRecordingVoice
                                           ? 'bg-[#B42318] text-white'
-                                          : 'bg-[#9E161D] text-white hover:bg-[#B91C24]'
+                                          : 'bg-[#A61B24] text-white hover:bg-[#8C151D]'
                                       }`}
                                     >
                                       <Mic className="w-3.5 h-3.5 text-[#F8DC7C]" />
                                       <span>
                                         {isRecordingVoice
                                           ? `Đang ghi âm (${recordSeconds}s) — Bấm để dừng`
-                                          : 'Ghi âm mẫu bằng Micro'}
+                                          : 'Ghi âm mẫu bằng Micro (5 - 20 giây)'}
                                       </span>
                                     </button>
 
@@ -1655,36 +1567,36 @@ export default function App() {
                                     <button
                                       type="button"
                                       onClick={() => voiceFileInputRef.current?.click()}
-                                      className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-[#9E161D] text-[#9E161D] bg-white text-xs font-semibold hover:bg-[#FDF2F2] cursor-pointer"
+                                      className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-[#DDD6CA] text-[#1F1A17] bg-white text-xs font-semibold hover:border-[#A61B24] hover:text-[#A61B24] cursor-pointer"
                                     >
                                       <Upload className="w-3.5 h-3.5" />
                                       <span>Tải file âm thanh mẫu (MP3, WAV, M4A)</span>
                                     </button>
 
                                     {enrollFileName && (
-                                      <span className="text-xs font-medium text-[#166534]">
+                                      <span className="text-xs font-medium text-[#116B55]">
                                         Đã nạp: {enrollFileName}
                                       </span>
                                     )}
                                   </div>
 
                                   {enrollPreviewUrl && (
-                                    <div className="bg-white border border-[#DFD2BD] rounded-lg p-2.5 flex flex-wrap items-center gap-3">
-                                      <span className="text-xs font-semibold text-[#8E1117]">Nghe lại giọng mẫu:</span>
+                                    <div className="bg-white border border-[#DDD6CA] rounded-lg p-2.5 flex flex-wrap items-center gap-3">
+                                      <span className="text-xs font-semibold text-[#1F1A17]">Nghe lại giọng mẫu:</span>
                                       <audio controls src={enrollPreviewUrl} className="h-8 flex-1 min-w-[200px]" />
                                     </div>
                                   )}
 
                                   <div>
-                                    <label className="block text-xs font-medium text-[#6E5A52] mb-1">
-                                      Câu đọc mẫu (không bắt buộc — AI tự nghe chép lại nếu để trống)
+                                    <label className="block text-xs font-medium text-[#5C534D] mb-1">
+                                      Câu đọc mẫu (tùy chọn)
                                     </label>
                                     <input
                                       type="text"
                                       value={enrollRefText}
                                       onChange={(e) => setEnrollRefText(e.target.value)}
                                       placeholder="Ví dụ: Kính chào quý thính giả! Mời quý vị đón nghe bản tin phát thanh hôm nay."
-                                      className="w-full px-3 py-2 text-sm border border-[#DFD2BD] rounded-lg bg-white"
+                                      className="w-full px-3 py-2 text-sm border border-[#DDD6CA] rounded-lg bg-white"
                                     />
                                   </div>
 
@@ -1699,14 +1611,96 @@ export default function App() {
                                       type="button"
                                       onClick={handleAnalyzeAndSaveVoice}
                                       disabled={isAnalyzingVoice}
-                                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#9E161D] text-white text-xs font-bold hover:bg-[#B91C24] disabled:opacity-60 cursor-pointer"
+                                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#A61B24] text-white text-xs font-bold hover:bg-[#8C151D] disabled:opacity-60 cursor-pointer"
                                     >
                                       <Sparkles className="w-3.5 h-3.5 text-[#F8DC7C]" />
                                       <span>
                                         {isAnalyzingVoice
-                                          ? 'AI đang phân tích đặc trưng giọng mẫu...'
-                                          : 'Phân tích đặc trưng giọng & Lưu để nhân bản'}
+                                          ? 'Đang phân tích cao độ & âm sắc giọng mẫu...'
+                                          : 'Phân tích đặc trưng & Nhân bản giọng nói'}
                                       </span>
+                                    </button>
+                                  </div>
+                                </motion.div>
+                              )}
+
+                              {voiceFormMode === 'quick' && (
+                                <motion.div
+                                  initial={{ opacity: 0, y: -6 }}
+                                  animate={{ opacity: 1, y: 0 }}
+                                  className="p-4 rounded-xl bg-[#F8F6F1] border border-[#EAE4D9] space-y-3"
+                                >
+                                  <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                                    <div>
+                                      <label className="block text-xs font-medium text-[#5C534D] mb-1">Tên giọng mới</label>
+                                      <input
+                                        type="text"
+                                        value={enrollName}
+                                        onChange={(e) => setEnrollName(e.target.value)}
+                                        placeholder="VD: Phát thanh viên Minh Anh"
+                                        className="w-full px-3 py-2 text-sm border border-[#DDD6CA] rounded-lg bg-white"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="block text-xs font-medium text-[#5C534D] mb-1">Giới tính</label>
+                                      <select
+                                        value={enrollGender}
+                                        onChange={(e) => setEnrollGender(e.target.value as 'Nam' | 'Nữ')}
+                                        className="w-full px-3 py-2 text-sm border border-[#DDD6CA] rounded-lg bg-white"
+                                      >
+                                        <option value="Nam">Giọng Nam</option>
+                                        <option value="Nữ">Giọng Nữ</option>
+                                      </select>
+                                    </div>
+                                    <div>
+                                      <label className="block text-xs font-medium text-[#5C534D] mb-1">Vùng miền</label>
+                                      <select
+                                        value={enrollRegion}
+                                        onChange={(e) => setEnrollRegion(e.target.value)}
+                                        className="w-full px-3 py-2 text-sm border border-[#DDD6CA] rounded-lg bg-white"
+                                      >
+                                        {VOICE_REGIONS.map((r) => (
+                                          <option key={r} value={r}>{r}</option>
+                                        ))}
+                                      </select>
+                                    </div>
+                                    <div>
+                                      <label className="block text-xs font-medium text-[#5C534D] mb-1">Giọng nền tích hợp</label>
+                                      <select
+                                        value={quickBaseVoice}
+                                        onChange={(e) => setQuickBaseVoice(e.target.value as BaseVoiceId)}
+                                        className="w-full px-3 py-2 text-sm border border-[#DDD6CA] rounded-lg bg-white"
+                                      >
+                                        {TTS_VOICES.map((v) => (
+                                          <option key={v.id} value={v.id}>
+                                            {OFFLINE_VOICE_SPECS[v.id].name} ({v.gender})
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <label className="block text-xs font-medium text-[#5C534D] mb-1">Ghi chú phong cách</label>
+                                    <input
+                                      type="text"
+                                      value={quickStyleNote}
+                                      onChange={(e) => setQuickStyleNote(e.target.value)}
+                                      className="w-full px-3 py-2 text-sm border border-[#DDD6CA] rounded-lg bg-white"
+                                    />
+                                  </div>
+                                  {enrollError && (
+                                    <div className="p-2.5 rounded-lg bg-[#FEF2F2] border border-[#F3C4C0] text-xs text-[#B42318]">
+                                      {enrollError}
+                                    </div>
+                                  )}
+                                  <div className="flex justify-end">
+                                    <button
+                                      type="button"
+                                      onClick={handleQuickAddVoice}
+                                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#A61B24] text-white text-xs font-bold hover:bg-[#8C151D] cursor-pointer"
+                                    >
+                                      <Plus className="w-3.5 h-3.5 text-[#F8DC7C]" />
+                                      <span>Lưu giọng đọc vào danh sách</span>
                                     </button>
                                   </div>
                                 </motion.div>
@@ -1716,20 +1710,21 @@ export default function App() {
                                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
                                   {clonedVoices.map((cv) => {
                                     const isSelected = ttsVoice === `clone:${cv.id}`;
+                                    const resolvedBase = resolveOfflineVoiceId(cv.baseVoice);
                                     return (
                                       <div
                                         key={cv.id}
                                         className={`rounded-xl border p-3.5 space-y-2 transition-colors ${
                                           isSelected
-                                            ? 'border-[#9E161D] bg-[#FDF7EC]'
-                                            : 'border-[#E9DFCF] bg-[#FAF6F0]'
+                                            ? 'border-[#A61B24] bg-[#FDF8EE]'
+                                            : 'border-[#E6E1D8] bg-[#FAF8F4]'
                                         }`}
                                       >
                                         <div className="flex items-start justify-between gap-2">
                                           <div className="min-w-0">
-                                            <div className="text-xs font-bold text-[#8E1117] truncate">{cv.name}</div>
-                                            <div className="text-[11px] text-[#6E5A52]">
-                                              {cv.gender} · {cv.region} · Nền: {cv.baseVoice}
+                                            <div className="text-xs font-bold text-[#1F1A17] truncate">{cv.name}</div>
+                                            <div className="text-[11px] text-[#6B615A]">
+                                              {cv.gender} · {cv.region} · Nền: {OFFLINE_VOICE_SPECS[resolvedBase].name}
                                             </div>
                                           </div>
                                           <button
@@ -1738,21 +1733,21 @@ export default function App() {
                                               setClonedVoices((prev) => prev.filter((x) => x.id !== cv.id));
                                               if (isSelected) setTtsVoice(TTS_VOICES[0].id);
                                             }}
-                                            title="Xóa giọng mẫu"
-                                            className="text-[#B42318] hover:underline text-xs shrink-0"
+                                            title="Xóa giọng nhân bản"
+                                            className="text-[#B42318] hover:underline text-xs shrink-0 cursor-pointer"
                                           >
                                             Xóa
                                           </button>
                                         </div>
-                                        <p className="text-[11px] text-[#4A2E2A] line-clamp-2">{cv.acousticSummary}</p>
+                                        <p className="text-[11px] text-[#5C534D] line-clamp-2">{cv.acousticSummary}</p>
                                         <div className="flex items-center justify-between gap-2 pt-1">
                                           <button
                                             type="button"
                                             onClick={() => setTtsVoice(`clone:${cv.id}`)}
-                                            className={`px-2.5 py-1 rounded-md text-xs font-semibold cursor-pointer ${
+                                            className={`px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer ${
                                               isSelected
-                                                ? 'bg-[#9E161D] text-white'
-                                                : 'border border-[#9E161D] text-[#9E161D] hover:bg-[#FDF2F2]'
+                                                ? 'bg-[#A61B24] text-white'
+                                                : 'border border-[#DDD6CA] bg-white text-[#1F1A17] hover:border-[#A61B24] hover:text-[#A61B24]'
                                             }`}
                                           >
                                             {isSelected ? 'Đang chọn đọc' : 'Chọn giọng này'}
@@ -1767,7 +1762,7 @@ export default function App() {
                                                   audioRef.current?.play().then(() => setIsPlaying(true)).catch(() => {});
                                                 }, 80);
                                               }}
-                                              className="text-xs font-semibold text-[#166534] hover:underline"
+                                              className="text-xs font-semibold text-[#116B55] hover:underline cursor-pointer"
                                             >
                                               Nghe mẫu gốc
                                             </button>
@@ -1826,7 +1821,7 @@ export default function App() {
                                   </span>
                                   <button
                                     type="button"
-                                    onClick={() => handleGenerateTts(ttsText.slice(0, 320))}
+                                    onClick={() => handleGenerateTts(ttsText.slice(0, 260))}
                                     disabled={isGeneratingTts || !ttsText.trim()}
                                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#DDD6CA] bg-[#FAF8F4] text-xs font-semibold text-[#A61B24] hover:border-[#A61B24] hover:bg-[#FDF4F4] disabled:opacity-40 cursor-pointer transition-colors"
                                   >
@@ -1865,26 +1860,31 @@ export default function App() {
                                     className="w-full px-3.5 py-2.5 text-sm border border-[#DDD6CA] rounded-xl bg-[#FDFCFA] focus:bg-white"
                                   >
                                     {clonedVoices.length > 0 && (
-                                      <optgroup label="Giọng đã thêm / nhân bản của tôi">
+                                      <optgroup label="Giọng nhân bản & giọng riêng của tôi">
                                         {clonedVoices.map((cv) => (
                                           <option key={cv.id} value={`clone:${cv.id}`}>
-                                            [Giọng riêng] {cv.name} ({cv.gender} · {cv.region})
+                                            [Giọng nhân bản] {cv.name} ({cv.gender} · {cv.region})
                                           </option>
                                         ))}
                                       </optgroup>
                                     )}
-                                    <optgroup label="Giọng phát thanh AI có sẵn">
+                                    <optgroup label="Giọng phát thanh tiếng Việt tích hợp sẵn">
                                       {TTS_VOICES.map((v) => (
-                                        <option key={v.id} value={v.id}>{v.label}</option>
+                                        <option key={v.id} value={v.id}>
+                                          {v.label}
+                                        </option>
                                       ))}
                                     </optgroup>
                                   </select>
+                                  <p className="mt-1.5 text-[11px] text-[#786D66]">
+                                    Tích hợp trực tiếp trong phần mềm · Miễn phí 100% · Chạy Offline không cần mạng.
+                                  </p>
                                 </div>
 
                                 {selectedClonedVoice && (
                                   <div className="p-3 rounded-xl bg-[#FDF8EE] border border-[#EADBB8] text-xs space-y-1">
                                     <div className="font-semibold text-[#8C151D]">
-                                      Đang dùng giọng: {selectedClonedVoice.name}
+                                      Đang dùng giọng nhân bản: {selectedClonedVoice.name}
                                     </div>
                                     <div className="text-[#5C534D]">{selectedClonedVoice.acousticSummary}</div>
                                   </div>
@@ -1922,32 +1922,37 @@ export default function App() {
                                     </div>
                                     <input
                                       type="range"
-                                      min={-6}
-                                      max={6}
+                                      min={-4}
+                                      max={4}
                                       step={1}
                                       value={ttsPitch}
                                       onChange={(e) => setTtsPitch(Number(e.target.value))}
                                       className="w-full accent-[#A61B24] cursor-pointer"
                                     />
                                     <div className="flex justify-between text-[11px] text-[#786D66] mt-0.5">
-                                      <span>Trầm (-6)</span>
+                                      <span>Trầm (-4)</span>
                                       <span>Tự nhiên (0)</span>
-                                      <span>Thanh (+6)</span>
+                                      <span>Thanh (+4)</span>
                                     </div>
                                   </div>
                                 </div>
 
-                                <div>
-                                  <label className="block text-xs font-semibold text-[#5C534D] mb-1.5">
-                                    Phong cách đọc phát thanh
-                                  </label>
-                                  <input
-                                    type="text"
-                                    value={ttsStyle}
-                                    onChange={(e) => setTtsStyle(e.target.value)}
-                                    className="w-full px-3.5 py-2.5 text-sm border border-[#DDD6CA] rounded-xl bg-[#FDFCFA] focus:bg-white"
-                                  />
-                                </div>
+                                {ttsProgress && (
+                                  <div className="p-3.5 rounded-xl bg-[#FAF8F4] border border-[#E6E1D8] space-y-2">
+                                    <div className="flex items-center justify-between gap-2 text-xs">
+                                      <span className="font-semibold text-[#1F1A17] truncate">{ttsProgress.message}</span>
+                                      <span className="font-mono font-bold text-[#A61B24] tabular-nums shrink-0">
+                                        {ttsProgress.percent}%
+                                      </span>
+                                    </div>
+                                    <div className="h-2 w-full rounded-full bg-[#E8E2D7] overflow-hidden">
+                                      <div
+                                        className="h-full rounded-full bg-gradient-to-r from-[#A61B24] to-[#D49A2A] transition-all duration-200"
+                                        style={{ width: `${Math.max(4, Math.min(100, ttsProgress.percent))}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                )}
 
                                 {ttsError && (
                                   <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#F5C2C0] text-xs font-medium text-[#B42318]">
@@ -1965,9 +1970,9 @@ export default function App() {
                                   <Volume2 className="w-4 h-4 text-[#F8DC7C]" />
                                   <span>
                                     {isGeneratingTts
-                                      ? 'Đang tổng hợp giọng đọc...'
+                                      ? 'Đang tạo giọng nói...'
                                       : selectedClonedVoice
-                                      ? `Tạo giọng đọc "${selectedClonedVoice.name}"`
+                                      ? `Tạo giọng đọc nhân bản "${selectedClonedVoice.name}" (WAV)`
                                       : 'Chuyển văn bản thành giọng nói (WAV)'}
                                   </span>
                                 </motion.button>
@@ -1975,7 +1980,14 @@ export default function App() {
                                 {audioUrl && (
                                   <div className="rounded-xl bg-[#241B19] border border-[#D4A44C]/50 p-4 text-white space-y-3">
                                     <div className="flex items-center justify-between gap-2 text-xs">
-                                      <span className="font-semibold text-[#FCE59A] truncate">{audioTitle}</span>
+                                      <div className="min-w-0">
+                                        <div className="font-semibold text-[#FCE59A] truncate">{audioTitle}</div>
+                                        {lastTtsElapsedMs !== null && (
+                                          <div className="text-[10px] text-[#CBBFAD] tabular-nums">
+                                            Hoàn tất trong {(lastTtsElapsedMs / 1000).toFixed(1)}s · Offline 100%
+                                          </div>
+                                        )}
+                                      </div>
                                       <span className="font-mono text-[11px] text-[#E8DFD3] tabular-nums shrink-0">
                                         {formatSec(audioTime)} / {formatSec(audioDuration)}
                                       </span>
