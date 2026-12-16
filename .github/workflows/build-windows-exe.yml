@@ -1,0 +1,43 @@
+name: Dong goi Windows EXE
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Tai ma nguon
+        uses: actions/checkout@v4
+
+      - name: Cai dat Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Cai dat thu vien
+        shell: cmd
+        run: npm.cmd install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Bien dich giao dien va bo giong doc Offline
+        shell: cmd
+        run: npm.cmd run build
+
+      - name: Dong goi file .EXE (Chay ngay + Bo cai dat)
+        shell: cmd
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          ELECTRON_BUILDER_ALLOW_UNRESOLVED_DEPENDENCIES: "true"
+        run: npm.cmd run pack:exe:all
+
+      - name: Tai len file .EXE de tai ve
+        uses: actions/upload-artifact@v4
+        with:
+          name: BienTapTruyenThanh-Windows-EXE
+          path: |
+            release/BienTapTruyenThanh-ChayNgay.exe
+            release/BienTapTruyenThanh-CaiDat.exe
+          if-no-files-found: error
