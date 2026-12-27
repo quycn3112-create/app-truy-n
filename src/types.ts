@@ -1,4 +1,105 @@
-export type NavSection = 'tts' | 'studio' | 'radio' | 'archive' | 'schedule' | 'python';
+export type NavSection = 'tts' | 'studio' | 'radio' | 'archive' | 'schedule' | 'settings' | 'python';
+
+export interface UserAccount {
+  id: string;
+  username: string;
+  passwordHash: string;
+  fullName: string;
+  unit: string;
+  avatarColor: string;
+  createdAt: string;
+  lastLoginAt?: string;
+}
+
+export type TtsQualityMode = 'fast' | 'broadcast';
+
+export type StudioEffectsPresetId = 'broadcast' | 'warm_studio' | 'outdoor_pa' | 'dry' | 'custom';
+
+export interface StudioAudioEffectsConfig {
+  enabled: boolean;
+  presetId: StudioEffectsPresetId;
+  applyTarget: 'voice' | 'master';
+  warmthDb: number;
+  reverb: {
+    enabled: boolean;
+    mixPct: number;
+    decaySec: number;
+    dampingHz: number;
+  };
+  echo: {
+    enabled: boolean;
+    mixPct: number;
+    delayMs: number;
+    feedbackPct: number;
+  };
+  compressor: {
+    enabled: boolean;
+    thresholdDb: number;
+    ratio: number;
+    attackMs: number;
+    releaseMs: number;
+    makeupGainDb: number;
+  };
+}
+
+export const STUDIO_EFFECTS_PRESETS: Record<
+  Exclude<StudioEffectsPresetId, 'custom'>,
+  { label: string; description: string; config: Omit<StudioAudioEffectsConfig, 'applyTarget'> }
+> = {
+  broadcast: {
+    label: 'Phát thanh chuẩn',
+    description: 'Giọng dày ấm, nén chuẩn đài phát thanh, vang phòng nhẹ',
+    config: {
+      enabled: true,
+      presetId: 'broadcast',
+      warmthDb: 2.5,
+      reverb: { enabled: true, mixPct: 14, decaySec: 0.9, dampingHz: 3200 },
+      echo: { enabled: false, mixPct: 10, delayMs: 160, feedbackPct: 18 },
+      compressor: { enabled: true, thresholdDb: -20, ratio: 4, attackMs: 8, releaseMs: 160, makeupGainDb: 3.5 },
+    },
+  },
+  warm_studio: {
+    label: 'Phòng thu vang ấm',
+    description: 'Tăng âm trầm ấm, độ vang mượt và tiếng vọng cực nhẹ',
+    config: {
+      enabled: true,
+      presetId: 'warm_studio',
+      warmthDb: 4.0,
+      reverb: { enabled: true, mixPct: 26, decaySec: 1.5, dampingHz: 2500 },
+      echo: { enabled: true, mixPct: 10, delayMs: 170, feedbackPct: 20 },
+      compressor: { enabled: true, thresholdDb: -22, ratio: 3.5, attackMs: 10, releaseMs: 180, makeupGainDb: 3.0 },
+    },
+  },
+  outdoor_pa: {
+    label: 'Loa truyền thanh',
+    description: 'Nén động lực mạnh, giọng vang rõ khi phát loa ngoài trời',
+    config: {
+      enabled: true,
+      presetId: 'outdoor_pa',
+      warmthDb: 1.5,
+      reverb: { enabled: true, mixPct: 18, decaySec: 1.2, dampingHz: 3800 },
+      echo: { enabled: true, mixPct: 18, delayMs: 210, feedbackPct: 26 },
+      compressor: { enabled: true, thresholdDb: -26, ratio: 6, attackMs: 5, releaseMs: 140, makeupGainDb: 5.0 },
+    },
+  },
+  dry: {
+    label: 'Âm thanh mộc',
+    description: 'Tắt toàn bộ hiệu ứng, giữ nguyên bản thu gốc',
+    config: {
+      enabled: false,
+      presetId: 'dry',
+      warmthDb: 0,
+      reverb: { enabled: false, mixPct: 0, decaySec: 0.8, dampingHz: 3200 },
+      echo: { enabled: false, mixPct: 0, delayMs: 160, feedbackPct: 15 },
+      compressor: { enabled: false, thresholdDb: -18, ratio: 3, attackMs: 10, releaseMs: 160, makeupGainDb: 0 },
+    },
+  },
+};
+
+export const DEFAULT_STUDIO_AUDIO_EFFECTS: StudioAudioEffectsConfig = {
+  ...STUDIO_EFFECTS_PRESETS.broadcast.config,
+  applyTarget: 'voice',
+};
 
 export type ScheduleDayCode = 'T2' | 'T3' | 'T4' | 'T5' | 'T6' | 'T7' | 'CN';
 
@@ -311,6 +412,7 @@ export interface ClonedVoiceProfile {
   cloneWarmthDb?: number;
   cloneBodyDb?: number;
   cloneClarityDb?: number;
+  formantBandsDb?: [number, number, number, number, number, number];
 }
 
 export const VOICE_REGIONS = [

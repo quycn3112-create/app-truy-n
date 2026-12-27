@@ -1,4 +1,10 @@
-import { AudioTrackConfig, BgmPresetId, StudioSlot, TrackKey } from '../types';
+import {
+  AudioTrackConfig,
+  BgmPresetId,
+  StudioAudioEffectsConfig,
+  StudioSlot,
+  TrackKey,
+} from '../types';
 
 function encodeWavFromAudioBuffer(buffer: AudioBuffer): Blob {
   const numChannels = Math.min(2, buffer.numberOfChannels);
@@ -328,9 +334,258 @@ export function computeEstimatedTimelineLayout(slots: StudioSlot[], gapMs: numbe
 }
 
 /**
+ * Tạo xung đáp ứng phòng thu stereo ấm áp (Impulse Response) cho bộ lọc Reverb.
+ * Kết hợp phản xạ sớm (early reflections) và đuôi vang mượt có lọc tần số cao để giọng không bị chói.
+ */
+export function createStudioReverbImpulseResponse(
+  ctx: BaseAudioContext,
+  decaySec: number,
+  dampingHz: number
+): AudioBuffer {
+  const sr = ctx.sampleRate;
+  const safeDecay = Math.max(0.3, Math.min(3.5, decaySec));
+  const length = Math.max(Math.floor(sr * 0.35), Math.floor(sr * safeDecay));
+  const impulse = ctx.createBuffer(2, length, sr);
+
+  // Hệ số lọc thông thấp 1 cực để làm ấm đuôi vang theo dampingHz
+  const rc = 1 / (2 * Math.PI * Math.max(1200, Math.min(8000, dampingHz)));
+  const dt = 1 / sr;
+  const alpha = dt / (rc + dt);
+
+  // Phản xạ sớm đặc trưng phòng thu gỗ chuẩn phát thanh (giây)
+  const earlyTaps = [0.011, 0.019, 0.028, 0.041, 0.056];
+
+  for (let ch = 0; ch < 2; ch++) {
+    const data = impulse.getChannelData(ch);
+    let lpState = 0;
+    // Giữ seed giả ngẫu nhiên ổn định giữa các lần xuất để âm sắc nhất quán
+    let seed = ch === 0 ? 13379 : 48271;
+    const nextRand = () => {
+      seed = (seed * 16807) % 2147483647;
+      return (seed / 2147483647) * 2 - 1;
+    };
+
+    for (let i = 0; i < length; i++) {
+      const t = i / sr;
+      // Pre-delay 14ms giữ nguyên độ rõ âm đầu của phát thanh viên
+      const preDelayGain = t < 0.014 ? 0 : Math.min(1, (t - 0.014) / 0.018);
+      const decayEnv = Math.exp((-4.6 * t) / safeDecay);
+      const white = nextRand();
+      lpState = lpState + alpha * (white - lpState);
+      data[i] = lpState * decayEnv * preDelayGain * 0.72;
+    }
+
+    // Chèn các điểm phản xạ sớm nhẹ giúp giọng có chiều sâu không gian tự nhiên
+    earlyTaps.forEach((tapSec, idx) => {
+      const sampleIdx = Math.floor((tapSec + ch * 0.0025) * sr);
+      if (sampleIdx > 0 && sampleIdx < length) {
+        data[sampleIdx] += (ch === 0 ? 1 : -1) * (0.26 / (idx + 1.2));
+      }
+    });
+  }
+
+  return impulse;
+}
+
+/**
+ * Xây dựng chuỗi xử lý hiệu ứng âm thanh chuẩn đài phát thanh:
+ * Warmth EQ -> Broadcast Compressor + Makeup Gain -> Echo (Delay) -> Studio Reverb -> Soft Limiter.
+ * Hoạt động đồng nhất trên cả AudioContext (nghe trực tiếp) lẫn OfflineAudioContext (xuất WAV).
+ */
+export function buildBroadcastEffectsChain(
+  ctx: BaseAudioContext,
+  effects: StudioAudioEffectsConfig
+): { input: AudioNode; output: AudioNode } {
+  const input = ctx.createGain();
+  input.gain.value = 1;
+
+  if (!effects.enabled) {
+    return { input, output: input };
+  }
+
+  let cursor: AudioNode = input;
+
+  // 1. Lọc ù nền nhẹ + Tăng độ trầm ấm (Broadcast Warmth) & độ rõ phụ âm
+  const hpf = ctx.createBiquadFilter();
+  hpf.type = 'highpass';
+  hpf.frequency.value = 72;
+  hpf.Q.value = 0.7;
+  cursor.connect(hpf);
+  cursor = hpf;
+
+  if (Math.abs(effects.warmthDb) > 0.05) {
+    const warmthShelf = ctx.createBiquadFilter();
+    warmthShelf.type = 'lowshelf';
+    warmthShelf.frequency.value = 185;
+    warmthShelf.gain.value = Math.max(-4, Math.min(8, effects.warmthDb));
+    cursor.connect(warmthShelf);
+    cursor = warmthShelf;
+  }
+
+  // 2. Bộ nén động lực phát thanh (Compressor + Makeup Gain)
+  if (effects.compressor.enabled) {
+    const presence = ctx.createBiquadFilter();
+    presence.type = 'peaking';
+    presence.frequency.value = 3050;
+    presence.Q.value = 1.1;
+    presence.gain.value = 1.2;
+    cursor.connect(presence);
+
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = Math.max(-45, Math.min(-4, effects.compressor.thresholdDb));
+    comp.knee.value = 14;
+    comp.ratio.value = Math.max(1.2, Math.min(16, effects.compressor.ratio));
+    comp.attack.value = Math.max(0.001, effects.compressor.attackMs / 1000);
+    comp.release.value = Math.max(0.03, effects.compressor.releaseMs / 1000);
+    presence.connect(comp);
+
+    const makeup = ctx.createGain();
+    const clampedDb = Math.max(-6, Math.min(12, effects.compressor.makeupGainDb));
+    makeup.gain.value = Math.pow(10, clampedDb / 20);
+    comp.connect(makeup);
+    cursor = makeup;
+  }
+
+  // 3. Bộ lọc Tiếng vọng (Echo / Warm Slapback Delay) song song
+  if (effects.echo.enabled && effects.echo.mixPct > 0) {
+    const echoSum = ctx.createGain();
+    const dryGain = ctx.createGain();
+    const wetGain = ctx.createGain();
+    const wetAmt = Math.max(0, Math.min(0.65, effects.echo.mixPct / 100));
+    dryGain.gain.value = 1;
+    wetGain.gain.value = wetAmt;
+
+    const delay = ctx.createDelay(1.2);
+    delay.delayTime.value = Math.max(0.05, Math.min(0.8, effects.echo.delayMs / 1000));
+
+    // Lọc ấm tiếng vọng để âm phản hồi êm dịu, không chói gắt
+    const echoTone = ctx.createBiquadFilter();
+    echoTone.type = 'lowpass';
+    echoTone.frequency.value = 2600;
+
+    const feedback = ctx.createGain();
+    feedback.gain.value = Math.max(0, Math.min(0.65, effects.echo.feedbackPct / 100));
+
+    cursor.connect(dryGain);
+    dryGain.connect(echoSum);
+
+    cursor.connect(delay);
+    delay.connect(echoTone);
+    echoTone.connect(feedback);
+    feedback.connect(delay);
+    echoTone.connect(wetGain);
+    wetGain.connect(echoSum);
+
+    cursor = echoSum;
+  }
+
+  // 4. Bộ lọc Độ vang phòng thu (Stereo Convolution Reverb) song song
+  if (effects.reverb.enabled && effects.reverb.mixPct > 0) {
+    const reverbSum = ctx.createGain();
+    const dryGain = ctx.createGain();
+    const wetGain = ctx.createGain();
+    const wetAmt = Math.max(0, Math.min(0.75, effects.reverb.mixPct / 100));
+    dryGain.gain.value = Math.max(0.68, 1 - wetAmt * 0.35);
+    wetGain.gain.value = wetAmt * 1.15;
+
+    const convolver = ctx.createConvolver();
+    convolver.buffer = createStudioReverbImpulseResponse(
+      ctx,
+      effects.reverb.decaySec,
+      effects.reverb.dampingHz
+    );
+
+    cursor.connect(dryGain);
+    dryGain.connect(reverbSum);
+
+    cursor.connect(convolver);
+    convolver.connect(wetGain);
+    wetGain.connect(reverbSum);
+
+    cursor = reverbSum;
+  }
+
+  // 5. Bộ giới hạn đỉnh an toàn chống méo vỡ tiếng
+  const safetyLimiter = ctx.createDynamicsCompressor();
+  safetyLimiter.threshold.value = -2;
+  safetyLimiter.knee.value = 4;
+  safetyLimiter.ratio.value = 12;
+  safetyLimiter.attack.value = 0.002;
+  safetyLimiter.release.value = 0.08;
+  cursor.connect(safetyLimiter);
+
+  return { input, output: safetyLimiter };
+}
+
+/**
+ * Nghe thử trực tiếp 1 tệp âm thanh qua chuỗi hiệu ứng phòng thu (Reverb, Echo, Compressor) ngay lập tức.
+ */
+export async function playClipWithLiveEffects(
+  audioUrl: string,
+  effects: StudioAudioEffectsConfig,
+  onEnded?: () => void
+): Promise<{ stop: () => void }> {
+  const AudioCtx =
+    window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const ctx = new AudioCtx();
+  let stopped = false;
+
+  try {
+    const buffer = await decodeUrlToBuffer(ctx, audioUrl);
+    if (stopped) {
+      ctx.close().catch(() => {});
+      return { stop: () => {} };
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+
+    const chain = buildBroadcastEffectsChain(ctx, effects);
+    src.connect(chain.input);
+    chain.output.connect(ctx.destination);
+
+    // Chờ thêm đuôi vang để kết thúc tự nhiên
+    const tailMs =
+      effects.enabled && (effects.reverb.enabled || effects.echo.enabled)
+        ? Math.min(1800, Math.round((effects.reverb.enabled ? effects.reverb.decaySec : 0.6) * 850))
+        : 120;
+
+    let closeTimer: number | null = null;
+    src.onended = () => {
+      if (stopped) return;
+      closeTimer = window.setTimeout(() => {
+        if (!stopped) {
+          stopped = true;
+          ctx.close().catch(() => {});
+          onEnded?.();
+        }
+      }, tailMs);
+    };
+
+    src.start(0);
+
+    return {
+      stop: () => {
+        if (stopped) return;
+        stopped = true;
+        if (closeTimer !== null) window.clearTimeout(closeTimer);
+        try {
+          src.stop();
+        } catch {
+          // ignore
+        }
+        ctx.close().catch(() => {});
+      },
+    };
+  } catch (err) {
+    ctx.close().catch(() => {});
+    throw err;
+  }
+}
+
+/**
  * Hòa âm song song toàn bộ các rãnh (Multi-Track DAW Mixdown) thành 1 file WAV chất lượng cao.
  * Hỗ trợ nhiều file chồng lớp cùng lúc trên nhiều rãnh khác nhau, Mute/Solo từng rãnh,
- * âm lượng riêng từng clip & từng rãnh, cắt đầu/cuối và Fade In/Fade Out mượt mà.
+ * âm lượng riêng từng clip & từng rãnh, cắt đầu/cuối, Fade In/Out và bộ lọc hiệu ứng phát thanh (Reverb, Echo, Compressor).
  */
 export async function renderFullStudioProgramWav(params: {
   slots: StudioSlot[];
@@ -340,13 +595,23 @@ export async function renderFullStudioProgramWav(params: {
   bgmVolumePct?: number;
   voiceVolumePct?: number;
   gapMs: number;
+  effects?: StudioAudioEffectsConfig;
 }): Promise<{
   dataUrl: string;
   durationSec: number;
   placements: TimelinePlacement[];
   bgmSpan: { startSec: number; endSec: number } | null;
 }> {
-  const { slots, tracks, bgmPreset = 'none', customBgmUrl, bgmVolumePct = 25, voiceVolumePct = 100, gapMs } = params;
+  const {
+    slots,
+    tracks,
+    bgmPreset = 'none',
+    customBgmUrl,
+    bgmVolumePct = 25,
+    voiceVolumePct = 100,
+    gapMs,
+    effects,
+  } = params;
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const probeCtx = new AudioCtx();
   const sr = 44100;
@@ -430,9 +695,14 @@ export async function renderFullStudioProgramWav(params: {
       );
     }
 
+    const effectsTailSec =
+      effects && effects.enabled && (effects.reverb.enabled || effects.echo.enabled)
+        ? Math.min(2.0, Math.max(0.5, effects.reverb.enabled ? effects.reverb.decaySec * 0.75 : 0.7))
+        : 0.15;
+
     const totalDuration = Math.max(
       1.0,
-      ...decodedSegments.map((s) => s.startSec + s.playDur + 0.15)
+      ...decodedSegments.map((s) => s.startSec + s.playDur + effectsTailSec)
     );
     const totalFrames = Math.max(sr, Math.ceil(totalDuration * sr));
     const offline = new OfflineAudioContext(2, totalFrames, sr);
@@ -445,6 +715,27 @@ export async function renderFullStudioProgramWav(params: {
     masterComp.attack.value = 0.005;
     masterComp.release.value = 0.15;
     masterComp.connect(offline.destination);
+
+    // Chuỗi hiệu ứng phát thanh (Reverb, Echo, Compressor, Warmth)
+    const fxEnabled = Boolean(effects?.enabled);
+    const applyToMaster = fxEnabled && effects?.applyTarget === 'master';
+    const applyToVoice = fxEnabled && effects?.applyTarget !== 'master';
+
+    const masterEntry: AudioNode = applyToMaster && effects
+      ? (() => {
+          const chain = buildBroadcastEffectsChain(offline, effects);
+          chain.output.connect(masterComp);
+          return chain.input;
+        })()
+      : masterComp;
+
+    const voiceBusEntry: AudioNode = applyToVoice && effects
+      ? (() => {
+          const chain = buildBroadcastEffectsChain(offline, effects);
+          chain.output.connect(masterComp);
+          return chain.input;
+        })()
+      : masterEntry;
 
     // 1. Trộn tất cả các clip trên tất cả các rãnh song song theo đúng vị trí startSec
     for (const seg of decodedSegments) {
@@ -472,8 +763,15 @@ export async function renderFullStudioProgramWav(params: {
         gainNode.gain.linearRampToValueAtTime(0.0001, seg.startSec + seg.playDur);
       }
 
+      const trackCfg = tracks?.find((t) => t.id === seg.trackKey || t.key === seg.trackKey);
+      const isVoiceClip =
+        seg.slot.itemType === 'speech' ||
+        seg.slot.itemType === 'audio_file' ||
+        trackCfg?.role === 'voice' ||
+        seg.trackKey === 'voice';
+
       src.connect(gainNode);
-      gainNode.connect(masterComp);
+      gainNode.connect(isVoiceClip ? voiceBusEntry : masterEntry);
       src.start(seg.startSec, seg.trimStart, seg.playDur);
     }
 

@@ -113,6 +113,40 @@ function createEmbeddedStaticServer() {
           return;
         }
 
+        // Tự động sắp xếp khung chương trình phát thanh hoàn toàn ngoại tuyến trong bản .exe
+        if (pathname === '/api/ai/arrange-program' && req.method === 'POST') {
+          const chunks = [];
+          for await (const chunk of req) chunks.push(chunk);
+          let payload = {};
+          try {
+            payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          } catch {
+            payload = {};
+          }
+          const items = Array.isArray(payload.bulletins) ? payload.bulletins : [];
+          const title = String(payload.programTitle || 'Chương trình Phát thanh Nội bộ').trim();
+          const ordered_items = items.map((b, idx) => ({
+            id: b.id,
+            title: b.title || `Bản tin số ${idx + 1}`,
+            transition_before:
+              idx === 0
+                ? 'Mở đầu chương trình là nội dung tin đáng chú ý sau đây.'
+                : 'Tiếp theo chương trình, mời các đồng chí cùng theo dõi nội dung tiếp theo.',
+          }));
+          const body = JSON.stringify({
+            program_title: title,
+            greeting_script: `Kính chào các đồng chí và các bạn. Mời các đồng chí cùng đón nghe ${title} với những tin tức nổi bật của đơn vị.`,
+            ordered_items,
+            closing_script: `Chương trình ${title} đến đây là hết. Cảm ơn các đồng chí và các bạn đã quan tâm theo dõi. Xin kính chào và hẹn gặp lại.`,
+          });
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': String(Buffer.byteLength(body)),
+          });
+          res.end(body);
+          return;
+        }
+
         // Phục vụ toàn bộ tệp tĩnh tích hợp trong dist/ (bao gồm bộ giọng nói Offline .wasm & .onnx)
         const safeRel = path.normalize(pathname).replace(/^([/\\])+/, '');
         let filePath = path.join(DIST_DIR, safeRel || 'index.html');

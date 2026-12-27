@@ -20,6 +20,7 @@ import {
   Volume2,
   Waves,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   BaseVoiceId,
@@ -39,169 +40,40 @@ import {
   StudioSlot,
   TTS_VOICES,
   TtsAudioClip,
+  TtsQualityMode,
+  UserAccount,
   VOICE_REGIONS,
 } from './types';
 import { AudioTrackStudio } from './components/AudioTrackStudio';
 import { RadioBroadcastPanel } from './components/RadioBroadcastPanel';
 import { NewsManagerPanel } from './components/NewsManagerPanel';
 import { BroadcastSchedulePanel } from './components/BroadcastSchedulePanel';
+import { PortalLoginScreen } from './components/PortalLoginScreen';
+import { AccountModal } from './components/AccountModal';
+import { AppHeaderBar } from './components/AppHeaderBar';
+import { SettingsPanel } from './components/SettingsPanel';
 import { extractWaveformPeaks } from './utils/audioMixer';
 import { playBroadcastReminderChime } from './utils/broadcastChime';
 import {
+  getInitials,
+  loadAccounts,
+  loadStoredSession,
+  persistSession,
+  saveAccounts,
+} from './utils/authStore';
+import {
+  FORMANT_BAND_LABELS,
   OFFLINE_VOICE_SPECS,
   OfflineTtsProgress,
   analyzeVoiceSampleOffline,
+  cancelActiveTtsSynthesis,
   resolveOfflineVoiceId,
+  stopStreamingPlayback,
   synthesizeOfflineNeuralTts,
   warmupInAppVoiceEngine,
 } from './utils/offlineTts';
 
 const CINEMATIC_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1];
-
-interface LightSparkle {
-  id: number;
-  leftPct: number;
-  delay: number;
-  duration: number;
-  size: number;
-  kind: 'beam' | 'spark';
-}
-
-const LIGHT_SPARKLES: LightSparkle[] = Array.from({ length: 18 }, (_, i) => ({
-  id: i,
-  leftPct: (i * 43 + 5) % 92,
-  delay: (i * 0.42) % 6,
-  duration: 6 + (i % 4) * 1.4,
-  size: 9 + (i % 3) * 3,
-  kind: i % 3 === 0 ? 'beam' : 'spark',
-}));
-
-function GoldenSparkleLayer() {
-  return (
-    <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden z-[1]">
-      {LIGHT_SPARKLES.map((p) => (
-        <motion.div
-          key={p.id}
-          initial={{ y: '105vh', opacity: 0 }}
-          animate={{ y: ['-5vh'], opacity: [0, 0.65, 0] }}
-          transition={{
-            duration: p.duration,
-            delay: p.delay,
-            repeat: Infinity,
-            ease: 'linear',
-          }}
-          style={{ left: `${p.leftPct}%`, position: 'absolute', top: 0 }}
-        >
-          {p.kind === 'beam' ? (
-            <div className="w-[1.5px] h-14 bg-gradient-to-t from-transparent via-[#F7D774]/75 to-transparent" />
-          ) : (
-            <svg width={p.size} height={p.size} viewBox="0 0 24 24" fill="none">
-              <circle cx="12" cy="12" r="3.5" fill="#FCE694" fillOpacity="0.75" />
-            </svg>
-          )}
-        </motion.div>
-      ))}
-    </div>
-  );
-}
-
-function HubTileEmblem({
-  icon,
-  gradientClass,
-  shadowClass,
-}: {
-  icon: React.ReactNode;
-  gradientClass: string;
-  shadowClass: string;
-}) {
-  return (
-    <div
-      className={`w-14 h-14 rounded-2xl ${gradientClass} border border-[#F8DC7C]/80 ${shadowClass} flex items-center justify-center text-[#FFF8DF] group-hover:scale-108 transition-transform duration-200`}
-    >
-      {icon}
-    </div>
-  );
-}
-
-function PortalMilitaryBackdrop() {
-  const [bgFailed, setBgFailed] = useState(false);
-  const [tankFailed, setTankFailed] = useState(false);
-
-  return (
-    <div
-      aria-hidden="true"
-      className="pointer-events-none absolute inset-0 overflow-hidden bg-gradient-to-b from-[#FFFDF2] via-[#FDF3D0] to-[#0B3522]"
-    >
-      {/* Nền chính tách từ ảnh 1: họa tiết trống đồng vàng kem, góc xanh-vàng sao đỏ và dải sóng xanh dưới đáy */}
-      {!bgFailed && (
-        <motion.img
-          src="/assets/aistudio/portal_bg_slide.png"
-          alt="Giao diện mở đầu nền vàng trống đồng và sao đỏ"
-          referrerPolicy="no-referrer"
-          onError={() => setBgFailed(true)}
-          initial={{ scale: 1.04, opacity: 0.85 }}
-          animate={{ scale: 1, opacity: 1 }}
-          transition={{ duration: 0.9, ease: CINEMATIC_EASE }}
-          className="absolute inset-0 w-full h-full object-cover object-center select-none"
-        />
-      )}
-
-      {/* Hiệu ứng luồng sáng vàng quét dịu trên nền */}
-      <motion.div
-        initial={{ x: '-60%', opacity: 0 }}
-        animate={{ x: ['-60%', '140%'], opacity: [0, 0.35, 0] }}
-        transition={{ duration: 6.5, repeat: Infinity, repeatDelay: 3.5, ease: 'easeInOut' }}
-        className="absolute inset-y-0 w-1/3 bg-gradient-to-r from-transparent via-[#FFF6C8]/65 to-transparent -skew-x-12"
-      />
-
-      {/* Xe tăng 365 cùng chiến sĩ chào và cờ đỏ sao vàng ở góc dưới bên phải */}
-      {!tankFailed && (
-        <motion.img
-          src="/assets/aistudio/portal_tank_cutout.png"
-          alt=""
-          referrerPolicy="no-referrer"
-          onError={() => setTankFailed(true)}
-          initial={{ opacity: 0, x: 48, y: 26, scale: 0.95 }}
-          animate={{ opacity: 1, x: 0, y: [0, -4, 0], scale: 1 }}
-          transition={{
-            opacity: { duration: 0.65, delay: 0.15, ease: CINEMATIC_EASE },
-            x: { duration: 0.72, delay: 0.15, ease: CINEMATIC_EASE },
-            scale: { duration: 0.72, delay: 0.15, ease: CINEMATIC_EASE },
-            y: { duration: 5.2, delay: 0.85, repeat: Infinity, ease: 'easeInOut' },
-          }}
-          className="absolute bottom-0 right-0 sm:right-3 md:right-6 w-52 sm:w-72 md:w-88 lg:w-[390px] xl:w-[440px] h-auto object-contain drop-shadow-[0_14px_26px_rgba(12,34,20,0.34)] select-none z-[2]"
-        />
-      )}
-
-      <GoldenSparkleLayer />
-    </div>
-  );
-}
-
-function HubLotusBackdrop() {
-  const [imgFailed, setImgFailed] = useState(false);
-
-  return (
-    <div
-      aria-hidden="true"
-      className="pointer-events-none absolute inset-0 overflow-hidden bg-gradient-to-b from-[#FAF5E4] via-[#F7F1DD] to-[#EAF0DC]"
-    >
-      {/* Nền ảnh 2: nền kem trống đồng góc phải & hàng hoa sen hồng dưới chân trang */}
-      {!imgFailed && (
-        <motion.img
-          src="/assets/aistudio/image_bf354af8.png"
-          alt="Giao diện chức năng nền trống đồng và hoa sen"
-          referrerPolicy="no-referrer"
-          onError={() => setImgFailed(true)}
-          initial={{ scale: 1.03, opacity: 0.85 }}
-          animate={{ scale: 1, opacity: 1 }}
-          transition={{ duration: 0.75, ease: CINEMATIC_EASE }}
-          className="absolute inset-0 w-full h-full object-cover object-bottom select-none"
-        />
-      )}
-    </div>
-  );
-}
 
 const STORAGE_KEY_BULLETINS = 'tltt_bulletins_v1';
 const STORAGE_KEY_CLONED_VOICES = 'tltt_cloned_voices_v1';
@@ -209,7 +81,80 @@ const STORAGE_KEY_RADIO_STATIONS = 'tltt_radio_stations_v1';
 const STORAGE_KEY_SCHEDULES = 'tltt_schedules_v1';
 
 export default function App() {
-  const [activeView, setActiveView] = useState<'portal' | 'hub' | NavSection>('portal');
+  // Quản lý tài khoản cán bộ & phiên đăng nhập cục bộ
+  const [accounts, setAccounts] = useState<UserAccount[]>(() => loadAccounts());
+  const [currentUser, setCurrentUser] = useState<UserAccount | null>(() => {
+    const stored = loadStoredSession();
+    if (!stored) return null;
+    const all = loadAccounts();
+    return all.find((a) => a.id === stored.userId) ?? null;
+  });
+  const [showAccountModal, setShowAccountModal] = useState(false);
+
+  const [activeView, setActiveView] = useState<'portal' | NavSection>('portal');
+
+  useEffect(() => {
+    saveAccounts(accounts);
+  }, [accounts]);
+
+  const handleLoginSuccess = (account: UserAccount, remember: boolean) => {
+    setAccounts((prev) => prev.map((a) => (a.id === account.id ? account : a)));
+    setCurrentUser(account);
+    persistSession({
+      userId: account.id,
+      remember,
+      signedInAt: new Date().toISOString(),
+    });
+    // Khởi động ngầm bộ giọng nói Web Worker ngay khi đăng nhập để Mục 1 sẵn sàng tức thì
+    warmupInAppVoiceEngine('vi_vivos_male_clear');
+    setActiveView('tts');
+  };
+
+  const handleRegisterAccount = (newAccount: UserAccount, remember: boolean) => {
+    setAccounts((prev) => [...prev, newAccount]);
+    setCurrentUser(newAccount);
+    persistSession({
+      userId: newAccount.id,
+      remember,
+      signedInAt: new Date().toISOString(),
+    });
+    warmupInAppVoiceEngine('vi_vivos_male_clear');
+    setActiveView('tts');
+  };
+
+  const handleUpdateAccount = (updated: UserAccount) => {
+    setAccounts((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+    if (currentUser?.id === updated.id) {
+      setCurrentUser(updated);
+    }
+  };
+
+  const handleDeleteAccount = (accountId: string) => {
+    setAccounts((prev) => prev.filter((a) => a.id !== accountId));
+  };
+
+  const handleSwitchAccount = (account: UserAccount) => {
+    const refreshed = {
+      ...account,
+      lastLoginAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+    };
+    setAccounts((prev) => prev.map((a) => (a.id === refreshed.id ? refreshed : a)));
+    setCurrentUser(refreshed);
+    persistSession({
+      userId: refreshed.id,
+      remember: true,
+      signedInAt: new Date().toISOString(),
+    });
+  };
+
+  const handleLogout = () => {
+    stopStreamingPlayback();
+    cancelActiveTtsSynthesis();
+    persistSession(null);
+    setCurrentUser(null);
+    setShowAccountModal(false);
+    setActiveView('portal');
+  };
 
   // Shared Archive state
   const [bulletins, setBulletins] = useState<BulletinRecord[]>(() => {
@@ -225,15 +170,23 @@ export default function App() {
     localStorage.setItem(STORAGE_KEY_BULLETINS, JSON.stringify(bulletins));
   }, [bulletins]);
 
-  // TTS tích hợp sẵn trong phần mềm & Nhân bản giọng nói (Offline 100%, miễn phí 100%)
+  // TTS tích hợp sẵn trong phần mềm & Nhân bản giọng nói (Web Worker nền · Streaming < 1s · Offline 100%)
   const [ttsTitle, setTtsTitle] = useState('');
   const [ttsText, setTtsText] = useState('');
   const [ttsVoice, setTtsVoice] = useState<string>(TTS_VOICES[0].id);
   const [ttsSpeed, setTtsSpeed] = useState<number>(1.0);
   const [ttsPitch, setTtsPitch] = useState<number>(0);
+  const [ttsQualityMode, setTtsQualityMode] = useState<TtsQualityMode>('broadcast');
+  const [streamPlaybackEnabled, setStreamPlaybackEnabled] = useState<boolean>(true);
+  const [speakingSentenceInfo, setSpeakingSentenceInfo] = useState<{
+    index: number;
+    total: number;
+    text: string;
+  } | null>(null);
   const [isGeneratingTts, setIsGeneratingTts] = useState(false);
   const [ttsProgress, setTtsProgress] = useState<OfflineTtsProgress | null>(null);
   const [lastTtsElapsedMs, setLastTtsElapsedMs] = useState<number | null>(null);
+  const [lastFirstChunkMs, setLastFirstChunkMs] = useState<number | null>(null);
   const [ttsError, setTtsError] = useState('');
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [audioTitle, setAudioTitle] = useState('Chưa nạp âm thanh');
@@ -251,6 +204,7 @@ export default function App() {
     }
   });
   const [voiceFormMode, setVoiceFormMode] = useState<'none' | 'clone' | 'quick'>('none');
+  const [tuningVoiceId, setTuningVoiceId] = useState<string | null>(null);
   const [enrollName, setEnrollName] = useState('');
   const [enrollGender, setEnrollGender] = useState<'Nam' | 'Nữ'>('Nam');
   const [enrollRegion, setEnrollRegion] = useState<string>(VOICE_REGIONS[0]);
@@ -263,12 +217,15 @@ export default function App() {
   const [enrollFileName, setEnrollFileName] = useState('');
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
+  const [micLevelPct, setMicLevelPct] = useState(0);
   const [isAnalyzingVoice, setIsAnalyzingVoice] = useState(false);
   const [enrollError, setEnrollError] = useState('');
   const voiceFileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<BlobPart[]>([]);
   const recordTimerRef = useRef<number | null>(null);
+  const micMeterRafRef = useRef<number | null>(null);
+  const micAudioCtxRef = useRef<AudioContext | null>(null);
 
   useEffect(() => {
     try {
@@ -456,7 +413,7 @@ export default function App() {
 
   const activeOfflineVoiceSpec = OFFLINE_VOICE_SPECS[activeOfflineVoiceId];
 
-  // Khởi động ngầm bộ giọng đọc tích hợp ngay khi vào Mục 1 hoặc Phòng thu để chạy siêu mượt
+  // Khởi động ngầm bộ giọng đọc Web Worker ngay khi vào Mục 1 hoặc Phòng thu để chạy siêu nhanh
   useEffect(() => {
     if (activeView === 'tts' || activeView === 'studio') {
       warmupInAppVoiceEngine(activeOfflineVoiceId);
@@ -501,10 +458,23 @@ export default function App() {
     e.target.value = '';
   };
 
+  const stopMicMeter = () => {
+    if (micMeterRafRef.current !== null) {
+      cancelAnimationFrame(micMeterRafRef.current);
+      micMeterRafRef.current = null;
+    }
+    if (micAudioCtxRef.current) {
+      micAudioCtxRef.current.close().catch(() => {});
+      micAudioCtxRef.current = null;
+    }
+    setMicLevelPct(0);
+  };
+
   const handleToggleVoiceRecording = async () => {
     if (isRecordingVoice) {
       mediaRecorderRef.current?.stop();
       setIsRecordingVoice(false);
+      stopMicMeter();
       if (recordTimerRef.current) {
         window.clearInterval(recordTimerRef.current);
         recordTimerRef.current = null;
@@ -519,15 +489,50 @@ export default function App() {
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
       const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/mp4';
       const recorder = new MediaRecorder(stream, { mimeType });
       recordedChunksRef.current = [];
+
+      // Đồng hồ đo mức âm thanh Micro trực tiếp (VU Meter)
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const meterCtx = new AudioCtx();
+        micAudioCtxRef.current = meterCtx;
+        const src = meterCtx.createMediaStreamSource(stream);
+        const analyser = meterCtx.createAnalyser();
+        analyser.fftSize = 256;
+        src.connect(analyser);
+        const dataArr = new Uint8Array(analyser.frequencyBinCount);
+        const tick = () => {
+          analyser.getByteTimeDomainData(dataArr);
+          let sum = 0;
+          for (let i = 0; i < dataArr.length; i++) {
+            const v = (dataArr[i] - 128) / 128;
+            sum += v * v;
+          }
+          const rms = Math.sqrt(sum / dataArr.length);
+          setMicLevelPct(Math.min(100, Math.round(rms * 280)));
+          micMeterRafRef.current = requestAnimationFrame(tick);
+        };
+        tick();
+      } catch {
+        // Bỏ qua nếu không khởi tạo được VU meter
+      }
 
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) recordedChunksRef.current.push(ev.data);
       };
       recorder.onstop = async () => {
+        stopMicMeter();
         stream.getTracks().forEach((t) => t.stop());
         const blob = new Blob(recordedChunksRef.current, { type: mimeType });
         const { base64, dataUrl } = await readBlobAsBase64(blob);
@@ -546,6 +551,7 @@ export default function App() {
           if (s >= 45) {
             recorder.stop();
             setIsRecordingVoice(false);
+            stopMicMeter();
             if (recordTimerRef.current) window.clearInterval(recordTimerRef.current);
             return 45;
           }
@@ -553,6 +559,7 @@ export default function App() {
         });
       }, 1000);
     } catch {
+      stopMicMeter();
       setEnrollError('Không truy cập được Micro. Hãy cấp quyền Micro cho trình duyệt hoặc tải lên tệp âm thanh.');
     }
   };
@@ -570,7 +577,7 @@ export default function App() {
     setEnrollError('');
     setIsAnalyzingVoice(true);
     try {
-      // Phân tích trực tiếp sinh trắc giọng mẫu ngay trong phần mềm (F0 cao độ, nhịp đọc, dải âm sắc 3 băng)
+      // Phân tích trực tiếp sinh trắc giọng mẫu 6 băng cộng hưởng ngay trong phần mềm
       const analysis = await analyzeVoiceSampleOffline(enrollPreviewUrl, enrollGender, enrollRegion);
 
       const newProfile: ClonedVoiceProfile = {
@@ -591,6 +598,7 @@ export default function App() {
         cloneWarmthDb: analysis.cloneWarmthDb,
         cloneBodyDb: analysis.cloneBodyDb,
         cloneClarityDb: analysis.cloneClarityDb,
+        formantBandsDb: analysis.formantBandsDb,
         createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
       };
 
@@ -607,6 +615,10 @@ export default function App() {
     } finally {
       setIsAnalyzingVoice(false);
     }
+  };
+
+  const handleUpdateClonedVoice = (voiceId: string, patch: Partial<ClonedVoiceProfile>) => {
+    setClonedVoices((prev) => prev.map((v) => (v.id === voiceId ? { ...v, ...patch } : v)));
   };
 
   const handleQuickAddVoice = () => {
@@ -655,34 +667,53 @@ export default function App() {
     ]);
   };
 
-  const handleGenerateTts = async (textOverride?: string) => {
+  const handleGenerateTts = async (textOverride?: string, profileOverride?: ClonedVoiceProfile | null) => {
     const content = (textOverride ?? ttsText).trim();
     if (!content) {
       setTtsError('Vui lòng nhập nội dung văn bản cần chuyển sang giọng nói.');
       return;
     }
 
+    const activeProfile = profileOverride !== undefined ? profileOverride : selectedClonedVoice;
+    const effectiveVoiceId = resolveOfflineVoiceId(
+      activeProfile ? activeProfile.baseVoice : ttsVoice
+    );
+    const effectiveSpec = OFFLINE_VOICE_SPECS[effectiveVoiceId];
+
+    // Dừng mọi luồng phát đang chạy trước khi tạo mới
+    if (audioRef.current) {
+      audioRef.current.pause();
+      setIsPlaying(false);
+    }
+    stopStreamingPlayback();
+
     setTtsError('');
+    setSpeakingSentenceInfo(null);
     setIsGeneratingTts(true);
-    setTtsProgress({ phase: 'engine', percent: 8, message: 'Đang chuẩn bị tạo giọng đọc...' });
+    setTtsProgress({ phase: 'engine', percent: 8, message: 'Đang chuẩn bị tạo giọng đọc trên luồng nền...' });
     try {
+      const useStreaming = streamPlaybackEnabled && !profileOverride;
       const result = await synthesizeOfflineNeuralTts({
         text: content,
-        voiceId: activeOfflineVoiceId,
-        clonedProfile: selectedClonedVoice,
+        voiceId: effectiveVoiceId,
+        clonedProfile: activeProfile,
         speed: ttsSpeed,
         pitchSemitones: ttsPitch,
+        qualityMode: ttsQualityMode,
+        streamPlayback: useStreaming,
         onProgress: (p) => setTtsProgress(p),
+        onSpeakingSentence: (info) => setSpeakingSentenceInfo(info),
       });
 
       setLastTtsElapsedMs(result.elapsedMs);
+      setLastFirstChunkMs(result.firstChunkMs ?? null);
 
-      const voiceDisplay = selectedClonedVoice
-        ? `${selectedClonedVoice.name} (Nhân bản)`
-        : `${activeOfflineVoiceSpec.name} (${activeOfflineVoiceSpec.gender})`;
+      const voiceDisplay = activeProfile
+        ? `${activeProfile.name} (Nhân bản)`
+        : `${effectiveSpec.name} (${effectiveSpec.gender})`;
 
       const finalTitle = `${ttsTitle.trim() || 'Giọng đọc phát thanh'}${
-        selectedClonedVoice ? ` (${selectedClonedVoice.name})` : ''
+        activeProfile ? ` (${activeProfile.name})` : ''
       }`;
       setAudioUrl(result.dataUrl);
       setAudioTitle(finalTitle);
@@ -709,17 +740,23 @@ export default function App() {
         );
       }
 
-      setTimeout(() => {
-        if (audioRef.current) {
-          audioRef.current.currentTime = 0;
-          audioRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
-        }
-      }, 120);
+      // Nếu không bật phát nối tiếp tức thì (hoặc đọc thử giọng nhân bản), tự động phát bản WAV hoàn chỉnh
+      if (!useStreaming) {
+        setTimeout(() => {
+          if (audioRef.current) {
+            audioRef.current.currentTime = 0;
+            audioRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
+          }
+        }, 120);
+      }
     } catch (err) {
       setTtsError(err instanceof Error ? err.message : String(err));
     } finally {
       setIsGeneratingTts(false);
-      setTimeout(() => setTtsProgress(null), 900);
+      setTimeout(() => {
+        setTtsProgress(null);
+        setSpeakingSentenceInfo(null);
+      }, 1200);
     }
   };
 
@@ -1089,97 +1126,81 @@ export default function App() {
     return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
   };
 
-  const featureTiles: Array<{
-    id: NavSection;
-    index: string;
-    label: string;
-    upperLabel: string;
-    caption: string;
-    cardHoverClass: string;
-    titleHoverClass: string;
-    hubIcon: React.ReactNode;
-  }> = [
-    {
-      id: 'tts',
-      index: '01',
-      label: 'Chuyển văn bản thành giọng nói',
-      upperLabel: 'CHUYỂN VĂN BẢN THÀNH GIỌNG NÓI',
-      caption: 'Chọn giọng đọc, tốc độ & độ cao',
-      cardHoverClass: 'hover:border-[#A61B24]/70 hover:bg-[#FFFBF9]',
-      titleHoverClass: 'group-hover:text-[#A61B24]',
-      hubIcon: (
-        <HubTileEmblem
-          icon={<Mic className="w-6 h-6" />}
-          gradientClass="bg-gradient-to-br from-[#B51F29] to-[#82121A]"
-          shadowClass="shadow-[0_6px_16px_rgba(166,27,36,0.22)]"
-        />
-      ),
-    },
-    {
-      id: 'studio',
-      index: '02',
-      label: 'Phòng thu, dựng tin truyền thanh',
-      upperLabel: 'PHÒNG THU, DỰNG TIN TRUYỀN THANH',
-      caption: 'Thu âm Mic, nhiều rãnh, nhạc nền & dạo',
-      cardHoverClass: 'hover:border-[#B46910]/70 hover:bg-[#FFFDF7]',
-      titleHoverClass: 'group-hover:text-[#9A550C]',
-      hubIcon: (
-        <HubTileEmblem
-          icon={<Sliders className="w-6 h-6" />}
-          gradientClass="bg-gradient-to-br from-[#C47616] to-[#8C4D09]"
-          shadowClass="shadow-[0_6px_16px_rgba(180,105,16,0.22)]"
-        />
-      ),
-    },
-    {
-      id: 'radio',
-      index: '03',
-      label: 'Phát tin',
-      upperLabel: 'PHÁT TIN',
-      caption: 'Phát các file đã làm & tiếp sóng Radio',
-      cardHoverClass: 'hover:border-[#116B55]/70 hover:bg-[#F6FCFA]',
-      titleHoverClass: 'group-hover:text-[#116B55]',
-      hubIcon: (
-        <HubTileEmblem
-          icon={<Radio className="w-6 h-6" />}
-          gradientClass="bg-gradient-to-br from-[#147D63] to-[#0D5241]"
-          shadowClass="shadow-[0_6px_16px_rgba(17,107,85,0.22)]"
-        />
-      ),
-    },
-    {
-      id: 'archive',
-      index: '04',
-      label: 'Quản lý tin truyền thanh',
-      upperLabel: 'QUẢN LÝ TIN TRUYỀN THANH',
-      caption: 'Kho file Word (.docx/.doc) & âm thanh',
-      cardHoverClass: 'hover:border-[#244C8F]/70 hover:bg-[#F6F9FE]',
-      titleHoverClass: 'group-hover:text-[#244C8F]',
-      hubIcon: (
-        <HubTileEmblem
-          icon={<FileText className="w-6 h-6" />}
-          gradientClass="bg-gradient-to-br from-[#2B5AA8] to-[#1B3A70]"
-          shadowClass="shadow-[0_6px_16px_rgba(36,76,143,0.22)]"
-        />
-      ),
-    },
-    {
-      id: 'schedule',
-      index: '05',
-      label: 'Lịch phát tin truyền thanh',
-      upperLabel: 'LỊCH PHÁT TIN TRUYỀN THANH',
-      caption: 'Lịch tuần, lịch tháng & nhắc giờ phát',
-      cardHoverClass: 'hover:border-[#A64B1C]/70 hover:bg-[#FFFBF6]',
-      titleHoverClass: 'group-hover:text-[#9A4216]',
-      hubIcon: (
-        <HubTileEmblem
-          icon={<CalendarClock className="w-6 h-6" />}
-          gradientClass="bg-gradient-to-br from-[#B85723] to-[#823812]"
-          shadowClass="shadow-[0_6px_16px_rgba(166,75,28,0.22)]"
-        />
-      ),
-    },
-  ];
+  const handleExportBackup = () => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      programTitle,
+      ttsVoice,
+      ttsQualityMode,
+      ttsSpeed,
+      ttsPitch,
+      streamPlaybackEnabled,
+      voiceVolume,
+      bgmVolume,
+      gapMs,
+      reminderEnabled,
+      reminderSound,
+      bulletins,
+      clonedVoices,
+      schedules,
+      customRadioStations: radioStations.filter((s) => s.isCustom),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `sao_luu_truyen_thanh_${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportBackup = (jsonText: string): { ok: boolean; message: string } => {
+    try {
+      const data = JSON.parse(jsonText) as Record<string, unknown>;
+      if (!data || typeof data !== 'object') {
+        return { ok: false, message: 'Tệp sao lưu không hợp lệ.' };
+      }
+      if (typeof data.programTitle === 'string') setProgramTitle(data.programTitle);
+      if (typeof data.ttsVoice === 'string') setTtsVoice(data.ttsVoice);
+      if (data.ttsQualityMode === 'broadcast' || data.ttsQualityMode === 'fast') {
+        setTtsQualityMode(data.ttsQualityMode);
+      }
+      if (typeof data.ttsSpeed === 'number') setTtsSpeed(data.ttsSpeed);
+      if (typeof data.ttsPitch === 'number') setTtsPitch(data.ttsPitch);
+      if (typeof data.streamPlaybackEnabled === 'boolean') setStreamPlaybackEnabled(data.streamPlaybackEnabled);
+      if (typeof data.voiceVolume === 'number') setVoiceVolume(data.voiceVolume);
+      if (typeof data.bgmVolume === 'number') setBgmVolume(data.bgmVolume);
+      if (typeof data.gapMs === 'number') setGapMs(data.gapMs);
+      if (typeof data.reminderEnabled === 'boolean') setReminderEnabled(data.reminderEnabled);
+      if (typeof data.reminderSound === 'boolean') setReminderSound(data.reminderSound);
+      if (Array.isArray(data.bulletins)) setBulletins(data.bulletins as BulletinRecord[]);
+      if (Array.isArray(data.clonedVoices)) setClonedVoices(data.clonedVoices as ClonedVoiceProfile[]);
+      if (Array.isArray(data.schedules)) setSchedules(data.schedules as BroadcastScheduleItem[]);
+      if (Array.isArray(data.customRadioStations)) {
+        const custom = data.customRadioStations as RadioStation[];
+        setRadioStations([...DEFAULT_RADIO_STATIONS, ...custom]);
+      }
+      return { ok: true, message: 'Đã khôi phục dữ liệu và cài đặt hệ thống thành công.' };
+    } catch {
+      return { ok: false, message: 'Không thể đọc tệp JSON sao lưu. Vui lòng kiểm tra lại tệp.' };
+    }
+  };
+
+  const handleResetDefaults = () => {
+    setProgramTitle('Chương trình Phát thanh');
+    setTtsVoice(TTS_VOICES[0].id);
+    setTtsQualityMode('broadcast');
+    setTtsSpeed(1.0);
+    setTtsPitch(0);
+    setStreamPlaybackEnabled(true);
+    setVoiceVolume(100);
+    setBgmVolume(22);
+    setGapMs(700);
+    setReminderEnabled(true);
+    setReminderSound(true);
+  };
 
   const pageTitles: Record<NavSection, { title: string; subtitle: string }> = {
     tts: {
@@ -1188,7 +1209,7 @@ export default function App() {
     },
     studio: {
       title: '02. Phòng thu, dựng tin truyền thanh',
-      subtitle: 'Thu âm trực tiếp, ghép giọng đọc, nhạc nền, nhạc dạo trên nhiều rãnh',
+      subtitle: 'Thu âm trực tiếp, ghép giọng đọc, nhạc nền, nhạc dạo và bộ lọc hiệu ứng phát thanh',
     },
     radio: {
       title: '03. Phát tin',
@@ -1201,6 +1222,10 @@ export default function App() {
     schedule: {
       title: '05. Lịch phát tin truyền thanh',
       subtitle: 'Quản lý khung giờ theo tuần, theo tháng và bật chuông nhắc phát sóng',
+    },
+    settings: {
+      title: '06. Cài đặt hệ thống',
+      subtitle: 'Cấu hình giọng đọc mặc định, phòng thu, chuông nhắc lịch và sao lưu dữ liệu cục bộ',
     },
     python: {
       title: '04. Quản lý tin truyền thanh',
@@ -1283,178 +1308,63 @@ export default function App() {
           )}
         </AnimatePresence>
 
+        {/* Cửa sổ quản lý hồ sơ & tài khoản cán bộ */}
+        <AnimatePresence>
+          {showAccountModal && currentUser && (
+            <AccountModal
+              currentUser={currentUser}
+              accounts={accounts}
+              onClose={() => setShowAccountModal(false)}
+              onUpdateAccount={handleUpdateAccount}
+              onDeleteAccount={handleDeleteAccount}
+              onSwitchAccount={handleSwitchAccount}
+              onLogout={handleLogout}
+            />
+          )}
+        </AnimatePresence>
+
         <AnimatePresence mode="wait">
-          {/* MÀN HÌNH 1: TRANG MỞ ĐẦU — NỀN ẢNH 1 + Ô CHỮ "PHẦN MỀM" XUỐNG DÒNG "BIÊN TẬP..." CÓ HIỆU ỨNG CHUYỂN ĐỘNG */}
+          {/* MÀN HÌNH 1: TRANG MỞ ĐẦU KÈM ĐĂNG NHẬP & QUẢN LÝ TÀI KHOẢN */}
           {activeView === 'portal' ? (
-            <motion.section
-              key="portal-screen"
-              initial={{ opacity: 0, scale: 0.98 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 1.04, y: -14 }}
-              transition={{ duration: 0.45, ease: CINEMATIC_EASE }}
-              className="relative flex-1 min-h-screen flex flex-col items-center justify-center px-6 py-12 overflow-hidden"
-            >
-              <PortalMilitaryBackdrop />
-
-              <div className="relative z-10 max-w-4xl w-full mx-auto flex flex-col items-center justify-center text-center pb-24 sm:pb-16 lg:pr-24">
-                <motion.button
-                  type="button"
-                  onClick={() => setActiveView('hub')}
-                  initial={{ opacity: 0, y: 26, scale: 0.92 }}
-                  animate={{ opacity: 1, y: [0, -5, 0], scale: 1 }}
-                  transition={{
-                    opacity: { duration: 0.55, ease: CINEMATIC_EASE },
-                    scale: { duration: 0.55, ease: CINEMATIC_EASE },
-                    y: { duration: 4.4, delay: 0.6, repeat: Infinity, ease: 'easeInOut' },
-                  }}
-                  whileHover={{ y: -8, scale: 1.03 }}
-                  whileTap={{ scale: 0.98 }}
-                  className="group relative overflow-hidden rounded-3xl bg-gradient-to-b from-[#A3141B] via-[#860E14] to-[#5E080C] border-2 border-[#E8BE54] ring-4 ring-[#F9E3A0]/45 px-8 sm:px-14 py-7 sm:py-9 shadow-[0_22px_54px_rgba(74,10,12,0.34),0_0_36px_rgba(232,190,84,0.35)] hover:border-[#FFF1BA] hover:shadow-[0_26px_62px_rgba(74,10,12,0.44),0_0_48px_rgba(252,229,154,0.62)] cursor-pointer transition-shadow max-w-2xl w-full"
-                >
-                  {/* Vệt sáng ánh kim lướt tự động */}
-                  <motion.span
-                    aria-hidden="true"
-                    initial={{ x: '-130%' }}
-                    animate={{ x: ['-130%', '230%'] }}
-                    transition={{ duration: 2.2, repeat: Infinity, repeatDelay: 3.2, ease: 'easeInOut' }}
-                    className="pointer-events-none absolute inset-y-0 w-1/3 bg-gradient-to-r from-transparent via-[#FFF6CE]/35 to-transparent -skew-x-12"
-                  />
-
-                  <span className="relative flex flex-col items-center gap-2.5 sm:gap-3">
-                    <motion.span
-                      initial={{ opacity: 0, y: 10 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ duration: 0.45, delay: 0.14, ease: CINEMATIC_EASE }}
-                      className="text-lg sm:text-2xl lg:text-[26px] font-extrabold uppercase tracking-[0.2em] text-[#FCE59A] drop-shadow-[0_2px_8px_rgba(32,2,4,0.45)]"
-                    >
-                      PHẦN MỀM
-                    </motion.span>
-
-                    <span
-                      aria-hidden="true"
-                      className="w-28 sm:w-36 h-[2px] rounded-full bg-gradient-to-r from-transparent via-[#F8DC7C] to-transparent"
-                    />
-
-                    <motion.span
-                      initial={{ opacity: 0, y: 12 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ duration: 0.48, delay: 0.24, ease: CINEMATIC_EASE }}
-                      className="text-xl sm:text-3xl lg:text-[34px] font-extrabold uppercase tracking-wide text-[#FFFDF7] leading-snug text-balance drop-shadow-[0_3px_12px_rgba(32,2,4,0.5)]"
-                    >
-                      BIÊN TẬP TIN TRUYỀN THANH NỘI BỘ
-                    </motion.span>
-                  </span>
-                </motion.button>
-              </div>
-            </motion.section>
-          ) : activeView === 'hub' ? (
-            /* MÀN HÌNH 2: GIAO DIỆN 5 CHỨC NĂNG TRÊN NỀN ẢNH 2 (HOA SEN & TRỐNG ĐỒNG) */
-            <motion.section
-              key="hub-screen"
-              initial={{ opacity: 0, scale: 0.96, y: 18 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.97, y: -14 }}
-              transition={{ duration: 0.42, ease: CINEMATIC_EASE }}
-              className="relative flex-1 min-h-screen flex flex-col items-center justify-center px-6 py-10 overflow-hidden"
-            >
-              <HubLotusBackdrop />
-
-              {/* Nút quay về trang mở đầu */}
-              <motion.button
-                type="button"
-                title="Quay về trang mở đầu"
-                aria-label="Quay về trang mở đầu"
-                onClick={() => setActiveView('portal')}
-                whileHover={{ scale: 1.06 }}
-                whileTap={{ scale: 0.95 }}
-                className="absolute top-4 right-5 z-20 w-11 h-11 rounded-xl bg-[#8E1117] hover:bg-[#6E0B10] border border-[#E5B94C] text-[#FCE59A] flex items-center justify-center shadow-lg cursor-pointer transition-colors"
-              >
-                <Home className="w-5 h-5" />
-              </motion.button>
-
-              <div className="relative z-10 max-w-5xl w-full mx-auto text-center space-y-8 pb-28 sm:pb-36">
-                <motion.div
-                  initial={{ opacity: 0, y: 14 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ duration: 0.38, delay: 0.04, ease: CINEMATIC_EASE }}
-                  className="flex flex-col items-center gap-1.5"
-                >
-                  <span className="text-xs sm:text-sm font-extrabold uppercase tracking-[0.22em] text-[#B46910]">
-                    PHẦN MỀM
-                  </span>
-                  <h1 className="text-xl sm:text-3xl font-extrabold uppercase tracking-wide text-[#8E1117] text-balance drop-shadow-[0_2px_10px_rgba(255,253,245,0.95)]">
-                    BIÊN TẬP TIN TRUYỀN THANH NỘI BỘ
-                  </h1>
-                </motion.div>
-
-                {/* 5 Ô CHỨC NĂNG PHỐI MÀU HÀI HÒA, DỄ NHÌN TRÊN NỀN HOA SEN */}
-                <div className="flex flex-wrap justify-center gap-4 sm:gap-5 max-w-5xl mx-auto">
-                  {featureTiles.map((tile, idx) => (
-                    <motion.button
-                      key={tile.id}
-                      type="button"
-                      onClick={() => setActiveView(tile.id)}
-                      initial={{ opacity: 0, y: 20, scale: 0.96 }}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      transition={{
-                        duration: 0.34,
-                        delay: 0.06 + idx * 0.05,
-                        ease: CINEMATIC_EASE,
-                      }}
-                      whileHover={{ y: -5, scale: 1.015 }}
-                      whileTap={{ scale: 0.985 }}
-                      className={`group relative w-full sm:w-[calc(50%-10px)] lg:w-[calc(33.333%-14px)] max-w-[300px] bg-white/95 backdrop-blur-md rounded-2xl border border-[#E5DEC9] ${tile.cardHoverClass} shadow-[0_8px_24px_rgba(68,42,32,0.08)] hover:shadow-[0_16px_34px_rgba(68,42,32,0.14)] px-5 py-6 min-h-[168px] flex flex-col items-center justify-center gap-3.5 cursor-pointer transition-all`}
-                    >
-                      {tile.hubIcon}
-                      <div className="space-y-1 text-center">
-                        <div
-                          className={`text-[13px] sm:text-sm font-extrabold tracking-tight text-[#1F1A17] ${tile.titleHoverClass} transition-colors leading-snug text-balance`}
-                        >
-                          {tile.index}. {tile.label}
-                        </div>
-                        <div className="text-xs text-[#6B615A] leading-relaxed">
-                          {tile.caption}
-                        </div>
-                      </div>
-                    </motion.button>
-                  ))}
-                </div>
-              </div>
-            </motion.section>
+            <PortalLoginScreen
+              accounts={accounts}
+              currentUser={currentUser}
+              onLoginSuccess={handleLoginSuccess}
+              onRegisterAccount={handleRegisterAccount}
+              onUpdateAccount={handleUpdateAccount}
+              onContinueWorkspace={() => setActiveView('tts')}
+              onLogout={handleLogout}
+            />
           ) : (
-            /* KHÔNG GIAN LÀM VIỆC CHỨC NĂNG — PHỐI MÀU THỐNG NHẤT, SÁNG RÕ & DỄ SỬ DỤNG */
-            <motion.div
-              key={`workspace-${activeView}`}
-              initial={{ opacity: 0, y: 14, scale: 0.99 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: -10, scale: 0.99 }}
-              transition={{ duration: 0.28, ease: CINEMATIC_EASE }}
-              className="flex-1 flex flex-col min-h-screen"
-            >
-              <header className="bg-gradient-to-r from-[#8C151D] via-[#A61B24] to-[#8C151D] text-[#FFFDF9] border-b border-[#DFB350] px-5 sm:px-8 py-3.5 flex items-center justify-between gap-4 shrink-0 z-30 shadow-[0_2px_12px_rgba(68,14,18,0.14)]">
-                <div className="min-w-0">
-                  <h1 className="text-base sm:text-lg font-bold tracking-tight text-[#FFF8E7] truncate">
-                    {pageTitles[activeView].title}
-                  </h1>
-                  <p className="hidden sm:block text-xs text-[#FCE7B2]/85 truncate mt-0.5">
-                    {pageTitles[activeView].subtitle}
-                  </p>
-                </div>
+            /* KHÔNG GIAN LÀM VIỆC: THANH TÊN PHẦN MỀM LỚN CĂN GIỮA + 5 CHỨC NĂNG MÀU SẮC MƯỢT MÀ */
+            <div key="authenticated-shell" className="flex-1 flex flex-col min-h-screen">
+              <AppHeaderBar
+                activeView={activeView}
+                onSelectView={(v) => setActiveView(v)}
+                onGoPortal={() => setActiveView('portal')}
+                currentUser={currentUser}
+                onOpenAccount={() => setShowAccountModal(true)}
+              />
 
-                <motion.button
-                  type="button"
-                  whileHover={{ scale: 1.02 }}
-                  whileTap={{ scale: 0.97 }}
-                  onClick={() => setActiveView('hub')}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#FDF2D0] hover:bg-[#FCE6A6] text-[#5C0D12] text-xs font-bold shadow-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <ArrowLeft className="w-4 h-4 shrink-0" />
-                  <span>Quay lại bảng chức năng</span>
-                </motion.button>
-              </header>
+              <motion.main
+                key={`workspace-${activeView}`}
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                transition={{ duration: 0.24, ease: CINEMATIC_EASE }}
+                className="flex-1 w-full bg-[#F7F5F0] overflow-y-auto"
+              >
+                <div className="max-w-[1320px] mx-auto w-full px-4 sm:px-6 lg:px-8 py-5 space-y-4">
+                  {/* Tiêu đề gọn của chức năng đang mở */}
+                  <div className="flex flex-wrap items-baseline justify-between gap-2 pb-2 border-b border-[#E5DEC9]">
+                    <h2 className="text-base sm:text-lg font-extrabold tracking-tight text-[#7D1017]">
+                      {pageTitles[activeView].title}
+                    </h2>
+                    <p className="text-xs text-[#6B615A]">
+                      {pageTitles[activeView].subtitle}
+                    </p>
+                  </div>
 
-              <main className="flex-1 w-full bg-[#F7F5F0] overflow-y-auto">
-                <div className="max-w-[1320px] mx-auto w-full px-4 sm:px-6 lg:px-8 py-6">
                   <div>
                         {/* CHỨC NĂNG 1: CHUYỂN VĂN BẢN THÀNH GIỌNG NÓI & NHÂN BẢN GIỌNG (TÍCH HỢP SẴN TRONG APP · OFFLINE 100%) */}
                         {activeView === 'tts' && (
@@ -1539,6 +1449,16 @@ export default function App() {
                                     </div>
                                   </div>
 
+                                  {/* Đoạn văn mẫu chuẩn phát thanh giúp ghi âm rõ âm sắc 6 băng */}
+                                  <div className="rounded-lg bg-white border border-[#E6DFD2] px-3.5 py-2.5 space-y-1">
+                                    <div className="text-[11px] font-bold text-[#8E1117]">
+                                      Đoạn đọc mẫu gợi ý (đọc tự nhiên 8–15 giây để máy đo chính xác cao độ &amp; âm sắc):
+                                    </div>
+                                    <p className="text-xs text-[#4A413B] italic leading-relaxed">
+                                      &ldquo;Kính chào quý thính giả và các đồng chí! Hôm nay toàn đơn vị tiếp tục thi đua huấn luyện giỏi, rèn luyện kỷ luật nghiêm, xây dựng cơ quan vững mạnh toàn diện.&rdquo;
+                                    </p>
+                                  </div>
+
                                   <div className="flex flex-wrap items-center gap-3">
                                     <button
                                       type="button"
@@ -1553,7 +1473,7 @@ export default function App() {
                                       <span>
                                         {isRecordingVoice
                                           ? `Đang ghi âm (${recordSeconds}s) — Bấm để dừng`
-                                          : 'Ghi âm mẫu bằng Micro (5 - 20 giây)'}
+                                          : 'Ghi âm mẫu bằng Micro (8 - 20 giây)'}
                                       </span>
                                     </button>
 
@@ -1579,6 +1499,21 @@ export default function App() {
                                       </span>
                                     )}
                                   </div>
+
+                                  {isRecordingVoice && (
+                                    <div className="rounded-lg bg-white border border-[#E9C6C8] p-2.5 space-y-1.5">
+                                      <div className="flex items-center justify-between text-[11px] font-semibold text-[#8C151D] tabular-nums">
+                                        <span>Mức tín hiệu Micro trực tiếp (giữ khoảng 40% - 85% để thu rõ nhất)</span>
+                                        <span>{micLevelPct}%</span>
+                                      </div>
+                                      <div className="h-2 w-full rounded-full bg-[#F1ECE3] overflow-hidden">
+                                        <div
+                                          className="h-full rounded-full bg-gradient-to-r from-[#116B55] via-[#D49A2A] to-[#B42318] transition-all duration-75"
+                                          style={{ width: `${Math.max(4, micLevelPct)}%` }}
+                                        />
+                                      </div>
+                                    </div>
+                                  )}
 
                                   {enrollPreviewUrl && (
                                     <div className="bg-white border border-[#DDD6CA] rounded-lg p-2.5 flex flex-wrap items-center gap-3">
@@ -1707,14 +1642,16 @@ export default function App() {
                               )}
 
                               {clonedVoices.length > 0 && (
-                                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
                                   {clonedVoices.map((cv) => {
                                     const isSelected = ttsVoice === `clone:${cv.id}`;
+                                    const isTuning = tuningVoiceId === cv.id;
                                     const resolvedBase = resolveOfflineVoiceId(cv.baseVoice);
+                                    const bands = cv.formantBandsDb;
                                     return (
                                       <div
                                         key={cv.id}
-                                        className={`rounded-xl border p-3.5 space-y-2 transition-colors ${
+                                        className={`rounded-xl border p-3.5 space-y-2.5 transition-colors ${
                                           isSelected
                                             ? 'border-[#A61B24] bg-[#FDF8EE]'
                                             : 'border-[#E6E1D8] bg-[#FAF8F4]'
@@ -1732,6 +1669,7 @@ export default function App() {
                                             onClick={() => {
                                               setClonedVoices((prev) => prev.filter((x) => x.id !== cv.id));
                                               if (isSelected) setTtsVoice(TTS_VOICES[0].id);
+                                              if (isTuning) setTuningVoiceId(null);
                                             }}
                                             title="Xóa giọng nhân bản"
                                             className="text-[#B42318] hover:underline text-xs shrink-0 cursor-pointer"
@@ -1739,35 +1677,157 @@ export default function App() {
                                             Xóa
                                           </button>
                                         </div>
+
                                         <p className="text-[11px] text-[#5C534D] line-clamp-2">{cv.acousticSummary}</p>
-                                        <div className="flex items-center justify-between gap-2 pt-1">
-                                          <button
-                                            type="button"
-                                            onClick={() => setTtsVoice(`clone:${cv.id}`)}
-                                            className={`px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer ${
-                                              isSelected
-                                                ? 'bg-[#A61B24] text-white'
-                                                : 'border border-[#DDD6CA] bg-white text-[#1F1A17] hover:border-[#A61B24] hover:text-[#A61B24]'
-                                            }`}
-                                          >
-                                            {isSelected ? 'Đang chọn đọc' : 'Chọn giọng này'}
-                                          </button>
-                                          {cv.sampleAudioDataUrl && (
+
+                                        {/* Hiển thị nhanh biểu đồ phổ 6 băng âm sắc đã trích xuất */}
+                                        {bands && bands.length === 6 && (
+                                          <div className="grid grid-cols-6 gap-1 pt-0.5" title="Biểu đồ 6 băng cộng hưởng âm sắc">
+                                            {bands.map((db, bIdx) => {
+                                              const pct = Math.max(15, Math.min(100, Math.round(((db + 4.5) / 9) * 100)));
+                                              return (
+                                                <div key={bIdx} className="flex flex-col items-center gap-0.5">
+                                                  <div className="w-full h-7 rounded bg-[#ECE6DA] flex items-end overflow-hidden p-[1px]">
+                                                    <div
+                                                      className="w-full rounded-xs bg-gradient-to-t from-[#9B1821] to-[#D49A2A]"
+                                                      style={{ height: `${pct}%` }}
+                                                    />
+                                                  </div>
+                                                  <span className="text-[9px] text-[#7A6F67] truncate w-full text-center">
+                                                    {FORMANT_BAND_LABELS[bIdx]}
+                                                  </span>
+                                                </div>
+                                              );
+                                            })}
+                                          </div>
+                                        )}
+
+                                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                          <div className="flex items-center gap-1.5">
                                             <button
                                               type="button"
-                                              onClick={() => {
-                                                setAudioUrl(cv.sampleAudioDataUrl!);
-                                                setAudioTitle(`Mẫu gốc: ${cv.name}`);
-                                                setTimeout(() => {
-                                                  audioRef.current?.play().then(() => setIsPlaying(true)).catch(() => {});
-                                                }, 80);
-                                              }}
-                                              className="text-xs font-semibold text-[#116B55] hover:underline cursor-pointer"
+                                              onClick={() => setTtsVoice(`clone:${cv.id}`)}
+                                              className={`px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer ${
+                                                isSelected
+                                                  ? 'bg-[#A61B24] text-white'
+                                                  : 'border border-[#DDD6CA] bg-white text-[#1F1A17] hover:border-[#A61B24] hover:text-[#A61B24]'
+                                              }`}
                                             >
-                                              Nghe mẫu gốc
+                                              {isSelected ? 'Đang chọn' : 'Chọn giọng'}
                                             </button>
-                                          )}
+                                            <button
+                                              type="button"
+                                              onClick={() => setTuningVoiceId(isTuning ? null : cv.id)}
+                                              className="px-2 py-1 rounded-lg border border-[#DDD6CA] bg-white text-[#5C534D] hover:text-[#A61B24] hover:border-[#A61B24] text-xs font-semibold cursor-pointer"
+                                            >
+                                              {isTuning ? 'Đóng chỉnh' : 'Tinh chỉnh'}
+                                            </button>
+                                          </div>
+
+                                          <div className="flex items-center gap-2">
+                                            <button
+                                              type="button"
+                                              disabled={isGeneratingTts}
+                                              onClick={() =>
+                                                handleGenerateTts(
+                                                  cv.sampleText ||
+                                                    'Kính chào quý thính giả! Đây là giọng đọc phát thanh đã được nhân bản trong phần mềm.',
+                                                  cv
+                                                )
+                                              }
+                                              className="text-xs font-semibold text-[#A61B24] hover:underline disabled:opacity-50 cursor-pointer"
+                                            >
+                                              Nghe thử
+                                            </button>
+                                            {cv.sampleAudioDataUrl && (
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  setAudioUrl(cv.sampleAudioDataUrl!);
+                                                  setAudioTitle(`Mẫu gốc: ${cv.name}`);
+                                                  setTimeout(() => {
+                                                    audioRef.current?.play().then(() => setIsPlaying(true)).catch(() => {});
+                                                  }, 80);
+                                                }}
+                                                className="text-xs font-semibold text-[#116B55] hover:underline cursor-pointer"
+                                              >
+                                                Mẫu gốc
+                                              </button>
+                                            )}
+                                          </div>
                                         </div>
+
+                                        {/* Bộ tinh chỉnh nhanh 4 thông số âm sắc giọng nhân bản */}
+                                        {isTuning && (
+                                          <div className="pt-2.5 mt-1 border-t border-[#E6DFD2] space-y-2 text-[11px] tabular-nums">
+                                            <label className="block">
+                                              <div className="flex justify-between text-[#574E47]">
+                                                <span>Bù cao độ</span>
+                                                <span className="font-mono font-bold text-[#A61B24]">
+                                                  {(cv.clonePitchOffset ?? 0) > 0
+                                                    ? `+${cv.clonePitchOffset}`
+                                                    : cv.clonePitchOffset ?? 0}{' '}
+                                                  st
+                                                </span>
+                                              </div>
+                                              <input
+                                                type="range"
+                                                min={-30}
+                                                max={30}
+                                                step={2}
+                                                value={Math.round((cv.clonePitchOffset ?? 0) * 10)}
+                                                onChange={(e) =>
+                                                  handleUpdateClonedVoice(cv.id, {
+                                                    clonePitchOffset: Number(e.target.value) / 10,
+                                                  })
+                                                }
+                                                className="w-full accent-[#A61B24]"
+                                              />
+                                            </label>
+                                            <label className="block">
+                                              <div className="flex justify-between text-[#574E47]">
+                                                <span>Độ trầm ấm</span>
+                                                <span className="font-mono font-bold text-[#A61B24]">
+                                                  {(cv.cloneWarmthDb ?? 0).toFixed(1)} dB
+                                                </span>
+                                              </div>
+                                              <input
+                                                type="range"
+                                                min={-40}
+                                                max={45}
+                                                step={5}
+                                                value={Math.round((cv.cloneWarmthDb ?? 0) * 10)}
+                                                onChange={(e) =>
+                                                  handleUpdateClonedVoice(cv.id, {
+                                                    cloneWarmthDb: Number(e.target.value) / 10,
+                                                  })
+                                                }
+                                                className="w-full accent-[#A61B24]"
+                                              />
+                                            </label>
+                                            <label className="block">
+                                              <div className="flex justify-between text-[#574E47]">
+                                                <span>Độ sáng rõ phụ âm</span>
+                                                <span className="font-mono font-bold text-[#A61B24]">
+                                                  {(cv.cloneClarityDb ?? 0).toFixed(1)} dB
+                                                </span>
+                                              </div>
+                                              <input
+                                                type="range"
+                                                min={-35}
+                                                max={45}
+                                                step={5}
+                                                value={Math.round((cv.cloneClarityDb ?? 0) * 10)}
+                                                onChange={(e) =>
+                                                  handleUpdateClonedVoice(cv.id, {
+                                                    cloneClarityDb: Number(e.target.value) / 10,
+                                                  })
+                                                }
+                                                className="w-full accent-[#A61B24]"
+                                              />
+                                            </label>
+                                          </div>
+                                        )}
                                       </div>
                                     );
                                   })}
@@ -1890,6 +1950,48 @@ export default function App() {
                                   </div>
                                 )}
 
+                                {/* Chọn chế độ tốc độ / chất lượng & Phát nối tiếp tức thì */}
+                                <div className="p-3.5 rounded-xl bg-[#FAF8F3] border border-[#E6DFD2] space-y-3">
+                                  <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#EFEAE0]">
+                                    <button
+                                      type="button"
+                                      onClick={() => setTtsQualityMode('broadcast')}
+                                      className={`inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-md text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                                        ttsQualityMode === 'broadcast'
+                                          ? 'bg-white text-[#8E1117] shadow-sm'
+                                          : 'text-[#665C54] hover:text-[#1F1A17]'
+                                      }`}
+                                    >
+                                      <Sparkles className="w-3.5 h-3.5" />
+                                      <span>Chuẩn phát thanh</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setTtsQualityMode('fast')}
+                                      className={`inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-md text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                                        ttsQualityMode === 'fast'
+                                          ? 'bg-white text-[#116B55] shadow-sm'
+                                          : 'text-[#665C54] hover:text-[#1F1A17]'
+                                      }`}
+                                    >
+                                      <Zap className="w-3.5 h-3.5" />
+                                      <span>Siêu nhanh (2.5x)</span>
+                                    </button>
+                                  </div>
+
+                                  <label className="flex items-start gap-2.5 text-xs text-[#4A413B] cursor-pointer select-none">
+                                    <input
+                                      type="checkbox"
+                                      checked={streamPlaybackEnabled}
+                                      onChange={(e) => setStreamPlaybackEnabled(e.target.checked)}
+                                      className="mt-0.5 rounded border-[#CFC5B4] accent-[#116B55]"
+                                    />
+                                    <span>
+                                      <strong className="text-[#1F1A17]">Phát nối tiếp tức thì:</strong> đọc ngay câu đầu dưới 1 giây trong lúc luồng nền tiếp tục dựng phần còn lại.
+                                    </span>
+                                  </label>
+                                </div>
+
                                 {/* Chỉnh tốc độ đọc & độ cao giọng nói */}
                                 <div className="p-4 rounded-xl bg-[#F8F6F1] border border-[#EAE4D9] space-y-3.5">
                                   <div>
@@ -1937,6 +2039,25 @@ export default function App() {
                                   </div>
                                 </div>
 
+                                {speakingSentenceInfo && (
+                                  <div className="p-3 rounded-xl bg-[#EEF8F4] border border-[#BFE2D5] text-xs space-y-1">
+                                    <div className="flex items-center justify-between gap-2 font-bold text-[#0F5C48] tabular-nums">
+                                      <span>Đang phát nối tiếp câu {speakingSentenceInfo.index + 1}/{speakingSentenceInfo.total}</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          stopStreamingPlayback();
+                                          setSpeakingSentenceInfo(null);
+                                        }}
+                                        className="text-[11px] underline cursor-pointer"
+                                      >
+                                        Tắt tiếng
+                                      </button>
+                                    </div>
+                                    <p className="text-[#23483E] line-clamp-2">{speakingSentenceInfo.text}</p>
+                                  </div>
+                                )}
+
                                 {ttsProgress && (
                                   <div className="p-3.5 rounded-xl bg-[#FAF8F4] border border-[#E6E1D8] space-y-2">
                                     <div className="flex items-center justify-between gap-2 text-xs">
@@ -1960,22 +2081,39 @@ export default function App() {
                                   </div>
                                 )}
 
-                                <motion.button
-                                  type="button"
-                                  whileTap={{ scale: 0.99 }}
-                                  onClick={() => handleGenerateTts()}
-                                  disabled={isGeneratingTts}
-                                  className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-[#A61B24] hover:bg-[#8C151D] text-white text-sm font-bold disabled:opacity-60 cursor-pointer shadow-sm transition-colors"
-                                >
-                                  <Volume2 className="w-4 h-4 text-[#F8DC7C]" />
-                                  <span>
-                                    {isGeneratingTts
-                                      ? 'Đang tạo giọng nói...'
-                                      : selectedClonedVoice
-                                      ? `Tạo giọng đọc nhân bản "${selectedClonedVoice.name}" (WAV)`
-                                      : 'Chuyển văn bản thành giọng nói (WAV)'}
-                                  </span>
-                                </motion.button>
+                                <div className="flex items-center gap-2">
+                                  <motion.button
+                                    type="button"
+                                    whileTap={{ scale: 0.99 }}
+                                    onClick={() => handleGenerateTts()}
+                                    disabled={isGeneratingTts}
+                                    className="flex-1 inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-[#A61B24] hover:bg-[#8C151D] text-white text-sm font-bold disabled:opacity-60 cursor-pointer shadow-sm transition-colors"
+                                  >
+                                    <Volume2 className="w-4 h-4 text-[#F8DC7C]" />
+                                    <span>
+                                      {isGeneratingTts
+                                        ? 'Đang tạo giọng nói mượt...'
+                                        : selectedClonedVoice
+                                        ? `Tạo giọng nhân bản "${selectedClonedVoice.name}"`
+                                        : 'Chuyển văn bản thành giọng nói (WAV)'}
+                                    </span>
+                                  </motion.button>
+                                  {isGeneratingTts && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        cancelActiveTtsSynthesis();
+                                        stopStreamingPlayback();
+                                        setIsGeneratingTts(false);
+                                        setTtsProgress(null);
+                                        setSpeakingSentenceInfo(null);
+                                      }}
+                                      className="px-3.5 py-3 rounded-xl border border-[#E5C5C3] bg-[#FEF2F2] text-[#B42318] hover:bg-[#FEE2E2] text-xs font-bold cursor-pointer whitespace-nowrap"
+                                    >
+                                      Dừng
+                                    </button>
+                                  )}
+                                </div>
 
                                 {audioUrl && (
                                   <div className="rounded-xl bg-[#241B19] border border-[#D4A44C]/50 p-4 text-white space-y-3">
@@ -1984,7 +2122,10 @@ export default function App() {
                                         <div className="font-semibold text-[#FCE59A] truncate">{audioTitle}</div>
                                         {lastTtsElapsedMs !== null && (
                                           <div className="text-[10px] text-[#CBBFAD] tabular-nums">
-                                            Hoàn tất trong {(lastTtsElapsedMs / 1000).toFixed(1)}s · Offline 100%
+                                            {lastFirstChunkMs !== null
+                                              ? `Phát câu đầu sau ${(lastFirstChunkMs / 1000).toFixed(1)}s · `
+                                              : ''}
+                                            Tổng {(lastTtsElapsedMs / 1000).toFixed(1)}s · Hậu kỳ phát thanh Offline
                                           </div>
                                         )}
                                       </div>
@@ -2241,10 +2382,52 @@ export default function App() {
                             onTestReminder={handleTestReminder}
                           />
                         )}
+
+                        {/* CHỨC NĂNG 6: CÀI ĐẶT HỆ THỐNG & SAO LƯU DỮ LIỆU */}
+                        {activeView === 'settings' && (
+                          <SettingsPanel
+                            currentUser={currentUser}
+                            onOpenAccount={() => setShowAccountModal(true)}
+                            onLogout={handleLogout}
+                            ttsVoice={ttsVoice}
+                            onTtsVoiceChange={setTtsVoice}
+                            clonedVoices={clonedVoices}
+                            ttsQualityMode={ttsQualityMode}
+                            onTtsQualityModeChange={setTtsQualityMode}
+                            ttsSpeed={ttsSpeed}
+                            onTtsSpeedChange={setTtsSpeed}
+                            ttsPitch={ttsPitch}
+                            onTtsPitchChange={setTtsPitch}
+                            streamingEnabled={streamPlaybackEnabled}
+                            onStreamingEnabledChange={setStreamPlaybackEnabled}
+                            programTitle={programTitle}
+                            onProgramTitleChange={setProgramTitle}
+                            voiceVolume={voiceVolume}
+                            onVoiceVolumeChange={setVoiceVolume}
+                            bgmVolume={bgmVolume}
+                            onBgmVolumeChange={setBgmVolume}
+                            gapMs={gapMs}
+                            onGapMsChange={setGapMs}
+                            reminderEnabled={reminderEnabled}
+                            onReminderEnabledChange={setReminderEnabled}
+                            reminderSound={reminderSound}
+                            onReminderSoundChange={setReminderSound}
+                            onTestReminder={() => handleTestReminder()}
+                            stats={{
+                              bulletinsCount: bulletins.length,
+                              clonedVoicesCount: clonedVoices.length,
+                              schedulesCount: schedules.length,
+                              radioStationsCount: radioStations.length,
+                            }}
+                            onExportBackup={handleExportBackup}
+                            onImportBackup={handleImportBackup}
+                            onResetDefaults={handleResetDefaults}
+                          />
+                        )}
                   </div>
                 </div>
-              </main>
-            </motion.div>
+              </motion.main>
+            </div>
           )}
         </AnimatePresence>
       </div>

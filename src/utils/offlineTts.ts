@@ -1,6 +1,4 @@
-import * as ort from 'onnxruntime-web';
-import { BaseVoiceId, ClonedVoiceProfile } from '../types';
-import { createPiperPhonemize } from './piperPhonemize.js';
+import { BaseVoiceId, ClonedVoiceProfile, TtsQualityMode } from '../types';
 
 export type OfflineModelId = 'vi_VN-vais1000-medium' | 'vi_VN-vivos-x_low';
 
@@ -38,9 +36,9 @@ export const OFFLINE_VOICE_SPECS: Record<BaseVoiceId, OfflineVoiceSpec> = {
     modelId: 'vi_VN-vivos-x_low',
     speakerId: 0,
     refPitchHz: 138,
-    baseLengthScale: 1.02,
-    noiseScale: 0.65,
-    noiseW: 0.8,
+    baseLengthScale: 1.01,
+    noiseScale: 0.64,
+    noiseW: 0.78,
   },
   vi_vivos_male_deep: {
     id: 'vi_vivos_male_deep',
@@ -50,9 +48,9 @@ export const OFFLINE_VOICE_SPECS: Record<BaseVoiceId, OfflineVoiceSpec> = {
     modelId: 'vi_VN-vivos-x_low',
     speakerId: 3,
     refPitchHz: 120,
-    baseLengthScale: 1.07,
+    baseLengthScale: 1.06,
     noiseScale: 0.62,
-    noiseW: 0.78,
+    noiseW: 0.76,
   },
   vi_vivos_female_fast: {
     id: 'vi_vivos_female_fast',
@@ -63,8 +61,8 @@ export const OFFLINE_VOICE_SPECS: Record<BaseVoiceId, OfflineVoiceSpec> = {
     speakerId: 12,
     refPitchHz: 225,
     baseLengthScale: 0.99,
-    noiseScale: 0.667,
-    noiseW: 0.8,
+    noiseScale: 0.65,
+    noiseW: 0.78,
   },
   vi_25h_female: {
     id: 'vi_25h_female',
@@ -74,9 +72,9 @@ export const OFFLINE_VOICE_SPECS: Record<BaseVoiceId, OfflineVoiceSpec> = {
     modelId: 'vi_VN-vivos-x_low',
     speakerId: 22,
     refPitchHz: 200,
-    baseLengthScale: 1.04,
-    noiseScale: 0.667,
-    noiseW: 0.8,
+    baseLengthScale: 1.03,
+    noiseScale: 0.65,
+    noiseW: 0.78,
   },
 };
 
@@ -95,22 +93,6 @@ export function resolveOfflineVoiceId(id?: string): BaseVoiceId {
   return 'vi_vais_female';
 }
 
-const LOCAL_MODEL_CACHE_NAME = 'inapp-tts-models-v2';
-const LOCAL_ENGINE_CACHE_NAME = 'inapp-tts-engine-v2';
-
-interface PiperVoiceConfig {
-  audio: { sample_rate: number };
-  espeak: { voice: string };
-  inference: { noise_scale: number; length_scale: number; noise_w: number };
-  num_speakers?: number;
-  speaker_id_map?: Record<string, number>;
-}
-
-interface LoadedModelBundle {
-  session: ort.InferenceSession;
-  config: PiperVoiceConfig;
-}
-
 export interface OfflineTtsProgress {
   phase: 'engine' | 'phonemize' | 'synthesize' | 'clone_dsp' | 'finalize';
   percent: number;
@@ -122,9 +104,13 @@ export interface OfflineTtsResult {
   dataUrl: string;
   durationSec: number;
   elapsedMs: number;
+  firstChunkMs?: number;
   sampleRate: number;
   modelId: OfflineModelId;
 }
+
+export const FORMANT_BAND_FREQS = [140, 320, 700, 1500, 3000, 5200] as const;
+export const FORMANT_BAND_LABELS = ['Siêu trầm', 'Ấm ngực', 'Độ dày', 'Trung âm', 'Sáng rõ', 'Thoát hơi'] as const;
 
 export interface VoiceBiometricAnalysis {
   baseVoice: BaseVoiceId;
@@ -136,204 +122,160 @@ export interface VoiceBiometricAnalysis {
   cloneWarmthDb: number;
   cloneBodyDb: number;
   cloneClarityDb: number;
+  formantBandsDb: [number, number, number, number, number, number];
   acousticSummary: string;
   stylePrompt: string;
 }
 
-const sessionCache = new Map<OfflineModelId, LoadedModelBundle>();
-const modelLoadPromises = new Map<OfflineModelId, Promise<LoadedModelBundle>>();
-let phonemizerAssetsPromise: Promise<{ wasm: ArrayBuffer; data: ArrayBuffer }> | null = null;
-let ortConfigured = false;
+// =========================================================================
+// QUẢN LÝ WEB WORKER CHẠY NỀN (KHÔNG ĐƠ GIAO DIỆN, TỐI ƯU TỐC ĐỘ)
+// =========================================================================
 
-function configureOrtOnce() {
-  if (ortConfigured) return;
-  ortConfigured = true;
-  ort.env.wasm.wasmPaths = '/tts-engine/';
-  ort.env.wasm.simd = true;
-  const canUseThreads = typeof crossOriginIsolated !== 'undefined' && crossOriginIsolated;
-  ort.env.wasm.numThreads = canUseThreads ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
+let sharedWorker: Worker | null = null;
+let nextRequestId = 1;
+const warmedModels = new Set<OfflineModelId>();
+
+interface ActiveRequestHandlers {
+  onProgress?: (p: OfflineTtsProgress) => void;
+  onChunk?: (chunk: {
+    index: number;
+    total: number;
+    text: string;
+    pcm: Float32Array;
+    sampleRate: number;
+    pauseMs: number;
+  }) => void;
+  onDone: (info: { sampleRate: number; modelId: OfflineModelId }) => void;
+  onError: (err: Error) => void;
 }
 
-async function loadBundledAsset(
-  cacheName: string,
-  localUrl: string,
-  contentType: string,
-  onDownloadProgress?: (loaded: number, total: number) => void
-): Promise<ArrayBuffer> {
-  if (typeof caches !== 'undefined') {
-    try {
-      const cache = await caches.open(cacheName);
-      const hit = await cache.match(localUrl);
-      if (hit) {
-        const buf = await hit.arrayBuffer();
-        if (buf.byteLength > 0) {
-          onDownloadProgress?.(buf.byteLength, buf.byteLength);
-          return buf;
-        }
-      }
-    } catch {
-      // Bỏ qua lỗi bộ nhớ đệm trình duyệt
-    }
-  }
+const activeRequests = new Map<number, ActiveRequestHandlers>();
 
-  const resp = await fetch(localUrl);
-  if (!resp.ok) {
-    throw new Error(`Không thể nạp tài nguyên giọng đọc tích hợp (${resp.status}).`);
-  }
-
-  const total = Number(resp.headers.get('Content-Length') || 0);
-  let buf: ArrayBuffer;
-
-  if (resp.body && onDownloadProgress) {
-    const reader = resp.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let loaded = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        chunks.push(value);
-        loaded += value.byteLength;
-        onDownloadProgress(loaded, total);
-      }
-    }
-    const merged = new Uint8Array(loaded);
-    let offset = 0;
-    for (const c of chunks) {
-      merged.set(c, offset);
-      offset += c.byteLength;
-    }
-    buf = merged.buffer;
-  } else {
-    buf = await resp.arrayBuffer();
-    onDownloadProgress?.(buf.byteLength, total || buf.byteLength);
-  }
-
-  if (typeof caches !== 'undefined' && buf.byteLength > 0) {
-    try {
-      const cache = await caches.open(cacheName);
-      await cache.put(
-        localUrl,
-        new Response(buf.slice(0), {
-          headers: {
-            'Content-Type': contentType,
-            'Content-Length': String(buf.byteLength),
-          },
-        })
-      );
-    } catch {
-      // Bỏ qua nếu bộ nhớ đệm trình duyệt đầy
-    }
-  }
-
-  return buf;
-}
-
-async function loadPhonemizerAssets(
-  onProgress?: (p: OfflineTtsProgress) => void
-): Promise<{ wasm: ArrayBuffer; data: ArrayBuffer }> {
-  if (!phonemizerAssetsPromise) {
-    phonemizerAssetsPromise = (async () => {
-      onProgress?.({
-        phase: 'engine',
-        percent: 10,
-        message: 'Đang khởi động bộ phát âm tiếng Việt tích hợp...',
-      });
-      const [wasm, data] = await Promise.all([
-        loadBundledAsset(LOCAL_ENGINE_CACHE_NAME, '/tts-engine/piper_phonemize.wasm', 'application/wasm'),
-        loadBundledAsset(LOCAL_ENGINE_CACHE_NAME, '/tts-engine/piper_phonemize.data', 'application/octet-stream'),
-      ]);
-      return { wasm, data };
-    })().catch((err) => {
-      phonemizerAssetsPromise = null;
-      throw err;
+function getOrCreateTtsWorker(): Worker {
+  if (!sharedWorker) {
+    sharedWorker = new Worker(new URL('../workers/ttsWorker.ts', import.meta.url), {
+      type: 'module',
     });
-  }
-  return phonemizerAssetsPromise;
-}
+    sharedWorker.onmessage = (event: MessageEvent) => {
+      const msg = event.data;
+      if (!msg) return;
 
-async function ensureModelLoaded(
-  modelId: OfflineModelId,
-  onProgress?: (p: OfflineTtsProgress) => void
-): Promise<LoadedModelBundle> {
-  const existing = sessionCache.get(modelId);
-  if (existing) return existing;
+      if (msg.type === 'warmed' && msg.modelId) {
+        warmedModels.add(msg.modelId as OfflineModelId);
+        return;
+      }
 
-  const inflight = modelLoadPromises.get(modelId);
-  if (inflight) return inflight;
+      const handlers = activeRequests.get(msg.requestId);
+      if (!handlers) return;
 
-  const loader = (async () => {
-    configureOrtOnce();
-    onProgress?.({
-      phase: 'engine',
-      percent: 18,
-      message: 'Đang nạp bộ giọng đọc tích hợp trong phần mềm...',
-    });
-
-    const jsonUrl = `/tts-engine/voices/${modelId}.onnx.json`;
-    const onnxUrl = `/tts-engine/voices/${modelId}.onnx`;
-
-    const jsonBuf = await loadBundledAsset(LOCAL_MODEL_CACHE_NAME, jsonUrl, 'application/json');
-    const config = JSON.parse(new TextDecoder('utf-8').decode(jsonBuf)) as PiperVoiceConfig;
-
-    const onnxBuf = await loadBundledAsset(
-      LOCAL_MODEL_CACHE_NAME,
-      onnxUrl,
-      'application/octet-stream',
-      (loaded, total) => {
-        const ratio = total > 0 ? Math.min(1, loaded / total) : 0.5;
-        onProgress?.({
-          phase: 'engine',
-          percent: Math.round(18 + ratio * 38),
-          message: 'Đang chuẩn bị bộ tổng hợp giọng đọc nội bộ...',
+      if (msg.type === 'progress') {
+        handlers.onProgress?.({
+          phase: msg.phase,
+          percent: msg.percent,
+          message: msg.message,
         });
+      } else if (msg.type === 'chunk') {
+        handlers.onChunk?.({
+          index: msg.index,
+          total: msg.total,
+          text: msg.text,
+          pcm: msg.pcm as Float32Array,
+          sampleRate: msg.sampleRate,
+          pauseMs: msg.pauseMs,
+        });
+      } else if (msg.type === 'done') {
+        activeRequests.delete(msg.requestId);
+        handlers.onDone({ sampleRate: msg.sampleRate, modelId: msg.modelId });
+      } else if (msg.type === 'cancelled') {
+        activeRequests.delete(msg.requestId);
+        handlers.onError(new Error('Đã dừng tổng hợp giọng nói.'));
+      } else if (msg.type === 'error') {
+        activeRequests.delete(msg.requestId);
+        handlers.onError(new Error(msg.message || 'Lỗi tổng hợp giọng nói nội bộ.'));
       }
-    );
+    };
+    sharedWorker.onerror = (err) => {
+      const failure = new Error(err.message || 'Lỗi luồng xử lý giọng nói nền.');
+      for (const [id, h] of activeRequests.entries()) {
+        activeRequests.delete(id);
+        h.onError(failure);
+      }
+      sharedWorker?.terminate();
+      sharedWorker = null;
+    };
+  }
+  return sharedWorker;
+}
 
-    onProgress?.({
-      phase: 'engine',
-      percent: 60,
-      message: 'Đang khởi tạo bộ tổng hợp âm thanh...',
-    });
-
-    const session = await ort.InferenceSession.create(new Uint8Array(onnxBuf), {
-      executionProviders: ['wasm'],
-      graphOptimizationLevel: 'all',
-    });
-
-    const bundle: LoadedModelBundle = { session, config };
-    sessionCache.set(modelId, bundle);
-    return bundle;
-  })().finally(() => {
-    modelLoadPromises.delete(modelId);
-  });
-
-  modelLoadPromises.set(modelId, loader);
-  return loader;
+export function isVoiceModelWarmed(voiceId?: string): boolean {
+  const spec = OFFLINE_VOICE_SPECS[resolveOfflineVoiceId(voiceId)];
+  return warmedModels.has(spec.modelId);
 }
 
 /**
- * Khởi động sẵn bộ giọng đọc tích hợp ở chế độ nền để lần bấm tạo giọng đầu tiên thật nhanh.
+ * Khởi động sẵn bộ giọng đọc tích hợp trên Web Worker nền ngay sau khi đăng nhập
+ * để lần bấm tạo giọng đầu tiên gần như tức thì (< 1 giây).
  */
 export function warmupInAppVoiceEngine(voiceId?: string): void {
-  const spec = OFFLINE_VOICE_SPECS[resolveOfflineVoiceId(voiceId)];
-  loadPhonemizerAssets().catch(() => {});
-  ensureModelLoaded(spec.modelId).catch(() => {});
+  try {
+    const spec = OFFLINE_VOICE_SPECS[resolveOfflineVoiceId(voiceId)];
+    const secondary: OfflineModelId =
+      spec.modelId === 'vi_VN-vivos-x_low' ? 'vi_VN-vais1000-medium' : 'vi_VN-vivos-x_low';
+    const worker = getOrCreateTtsWorker();
+    worker.postMessage({
+      type: 'warmup',
+      modelId: spec.modelId,
+      secondaryModelId: secondary,
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export function cancelActiveTtsSynthesis(requestId?: number): void {
+  if (!sharedWorker) return;
+  if (requestId !== undefined) {
+    sharedWorker.postMessage({ type: 'cancel', requestId });
+  } else {
+    for (const id of activeRequests.keys()) {
+      sharedWorker.postMessage({ type: 'cancel', requestId: id });
+    }
+  }
 }
 
 // =========================================================================
-// PHÂN TÍCH SINH TRẮC GIỌNG MẪU CỤC BỘ (NHÂN BẢN GIỌNG NÓI 100% OFFLINE)
+// PHÂN TÍCH SINH TRẮC GIỌNG MẪU 6 BĂNG CỘNG HƯỞNG (NHÂN BẢN GIỌNG OFFLINE)
 // =========================================================================
 
+// Bảng ánh xạ giọng nền VIVOS 65 người nói theo cao độ và đặc trưng âm sắc
+const VIVOS_MATCH_CATALOG: Array<{
+  speakerId: number;
+  gender: 'Nam' | 'Nữ';
+  regionHint: 'Bắc' | 'Trung' | 'Nam';
+  pitchHz: number;
+  baseVoice: BaseVoiceId;
+}> = [
+  { speakerId: 3, gender: 'Nam', regionHint: 'Bắc', pitchHz: 112, baseVoice: 'vi_vivos_male_deep' },
+  { speakerId: 5, gender: 'Nam', regionHint: 'Trung', pitchHz: 122, baseVoice: 'vi_vivos_male_deep' },
+  { speakerId: 0, gender: 'Nam', regionHint: 'Bắc', pitchHz: 136, baseVoice: 'vi_vivos_male_clear' },
+  { speakerId: 7, gender: 'Nam', regionHint: 'Nam', pitchHz: 142, baseVoice: 'vi_vivos_male_clear' },
+  { speakerId: 14, gender: 'Nam', regionHint: 'Bắc', pitchHz: 156, baseVoice: 'vi_vivos_male_clear' },
+  { speakerId: 18, gender: 'Nam', regionHint: 'Nam', pitchHz: 128, baseVoice: 'vi_vivos_male_deep' },
+  { speakerId: 22, gender: 'Nữ', regionHint: 'Bắc', pitchHz: 188, baseVoice: 'vi_25h_female' },
+  { speakerId: 28, gender: 'Nữ', regionHint: 'Nam', pitchHz: 198, baseVoice: 'vi_25h_female' },
+  { speakerId: 12, gender: 'Nữ', regionHint: 'Bắc', pitchHz: 222, baseVoice: 'vi_vivos_female_fast' },
+  { speakerId: 35, gender: 'Nữ', regionHint: 'Trung', pitchHz: 210, baseVoice: 'vi_25h_female' },
+  { speakerId: 41, gender: 'Nữ', regionHint: 'Nam', pitchHz: 234, baseVoice: 'vi_vivos_female_fast' },
+];
+
 function estimateFramePitchHz(frame: Float32Array, sampleRate: number): number | null {
-  // Kiểm tra năng lượng khung (bỏ qua khoảng lặng)
   let rms = 0;
   for (let i = 0; i < frame.length; i++) rms += frame[i] * frame[i];
   rms = Math.sqrt(rms / frame.length);
-  if (rms < 0.015) return null;
+  if (rms < 0.014) return null;
 
-  const minLag = Math.floor(sampleRate / 320); // 320 Hz
-  const maxLag = Math.min(frame.length - 1, Math.floor(sampleRate / 75)); // 75 Hz
+  const minLag = Math.floor(sampleRate / 340);
+  const maxLag = Math.min(frame.length - 1, Math.floor(sampleRate / 72));
   if (maxLag <= minLag) return null;
 
   let bestLag = -1;
@@ -357,8 +299,61 @@ function estimateFramePitchHz(frame: Float32Array, sampleRate: number): number |
     }
   }
 
-  if (bestCorr < 0.52 || bestLag <= 0) return null;
+  if (bestCorr < 0.5 || bestLag <= 0) return null;
   return sampleRate / bestLag;
+}
+
+/**
+ * Đo năng lượng 6 dải tần cộng hưởng âm sắc thực bằng bộ lọc Biquad bandpass OfflineAudioContext.
+ */
+async function measureSixBandVocalEnvelope(
+  channelData: Float32Array,
+  sampleRate: number
+): Promise<[number, number, number, number, number, number]> {
+  // Giới hạn tối đa 12 giây mẫu để phân tích siêu nhanh (< 120ms)
+  const maxSamples = Math.min(channelData.length, Math.floor(sampleRate * 12));
+  const slice = channelData.subarray(0, maxSamples);
+
+  const rmsList: number[] = [];
+  for (const freq of FORMANT_BAND_FREQS) {
+    try {
+      const off = new OfflineAudioContext(1, slice.length, sampleRate);
+      const buf = off.createBuffer(1, slice.length, sampleRate);
+      buf.getChannelData(0).set(slice);
+
+      const src = off.createBufferSource();
+      src.buffer = buf;
+
+      const bp = off.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = freq;
+      bp.Q.value = 1.4;
+
+      src.connect(bp);
+      bp.connect(off.destination);
+      src.start(0);
+
+      const rendered = await off.startRendering();
+      const out = rendered.getChannelData(0);
+      let sumSq = 0;
+      for (let i = 0; i < out.length; i++) sumSq += out[i] * out[i];
+      rmsList.push(Math.sqrt(sumSq / Math.max(1, out.length)) + 1e-6);
+    } catch {
+      rmsList.push(0.05);
+    }
+  }
+
+  // Đường cong chuẩn phát thanh tham chiếu tương đối cho 6 dải (140, 320, 700, 1500, 3000, 5200Hz)
+  const refProfile = [0.22, 0.34, 0.3, 0.24, 0.16, 0.09];
+  const totalEnergy = rmsList.reduce((a, b) => a + b, 0) || 1;
+  const relDb = rmsList.map((rms, idx) => {
+    const ratio = rms / totalEnergy / refProfile[idx];
+    const db = 10 * Math.log10(Math.max(0.2, Math.min(5.0, ratio)));
+    // Nén về [-4.2, +4.2] dB để tái tạo màu giọng chân thực mà không bị ù hay gắt
+    return Number(Math.max(-4.2, Math.min(4.2, db * 0.65)).toFixed(1));
+  });
+
+  return [relDb[0], relDb[1], relDb[2], relDb[3], relDb[4], relDb[5]];
 }
 
 export async function analyzeVoiceSampleOffline(
@@ -379,17 +374,11 @@ export async function analyzeVoiceSampleOffline(
     const ch = decoded.getChannelData(0);
     const durationSec = Math.round(decoded.duration * 10) / 10;
 
-    // 1. Đo cao độ cơ bản (F0 Hz) trên các khung có tiếng nói
+    // 1. Đo cao độ cơ bản (F0 Hz) và mật độ âm tiết
     const frameSize = Math.floor(sampleRate * 0.032);
-    const hop = Math.floor(sampleRate * 0.02);
+    const hop = Math.floor(sampleRate * 0.022);
     const pitches: number[] = [];
     const energies: number[] = [];
-    let lowEnergy = 0;
-    let highEnergy = 0;
-
-    // Bộ lọc đơn giản tách dải trầm và dải sáng (1st-order low-pass / high-pass)
-    let lpState = 0;
-    const lpAlpha = 0.08;
 
     for (let offset = 0; offset + frameSize < ch.length; offset += hop) {
       const frame = ch.subarray(offset, offset + frameSize);
@@ -397,14 +386,7 @@ export async function analyzeVoiceSampleOffline(
       if (f0) pitches.push(f0);
 
       let frameE = 0;
-      for (let i = 0; i < frame.length; i++) {
-        const s = frame[i];
-        frameE += s * s;
-        lpState += lpAlpha * (s - lpState);
-        lowEnergy += lpState * lpState;
-        const hp = s - lpState;
-        highEnergy += hp * hp;
-      }
+      for (let i = 0; i < frame.length; i++) frameE += frame[i] * frame[i];
       energies.push(Math.sqrt(frameE / frame.length));
     }
 
@@ -415,7 +397,7 @@ export async function analyzeVoiceSampleOffline(
         ? Math.round(pitches[Math.floor(pitches.length * 0.5)])
         : defaultPitch;
 
-    // 2. Đo nhịp nói tự nhiên dựa trên mật độ đỉnh âm tiết
+    // 2. Đo nhịp nói tự nhiên theo mật độ âm tiết
     const avgE = energies.reduce((acc, v) => acc + v, 0) / Math.max(1, energies.length);
     let syllablePeaks = 0;
     for (let i = 1; i < energies.length - 1; i++) {
@@ -423,72 +405,63 @@ export async function analyzeVoiceSampleOffline(
         syllablePeaks++;
       }
     }
-    const voicedSec = Math.max(0.8, energies.filter((e) => e > avgE * 0.35).length * 0.02);
+    const voicedSec = Math.max(0.8, energies.filter((e) => e > avgE * 0.35).length * 0.022);
     const syllablesPerSec = syllablePeaks / voicedSec;
     const cloneSpeedScale = Number(
       Math.max(0.9, Math.min(1.14, 1 + (syllablesPerSec - 4.2) * 0.045)).toFixed(2)
     );
 
-    // 3. Đo tỷ lệ âm trầm / âm sáng để tạo bộ lọc cộng hưởng âm sắc riêng của người nói
-    const brightnessRatio = highEnergy / Math.max(1e-6, lowEnergy);
-    const cloneWarmthDb = Number(
-      Math.max(-3.5, Math.min(4.5, (1.15 - brightnessRatio) * 2.8)).toFixed(1)
-    );
-    const cloneClarityDb = Number(
-      Math.max(-3.0, Math.min(4.5, (brightnessRatio - 0.85) * 2.6)).toFixed(1)
-    );
-    const cloneBodyDb = Number(
-      Math.max(-2.0, Math.min(3.5, gender === 'Nam' ? 1.8 : 1.0)).toFixed(1)
-    );
+    // 3. Phân tích 6 dải tần cộng hưởng âm sắc thực
+    const formantBandsDb = await measureSixBandVocalEnvelope(ch, sampleRate);
+    const cloneWarmthDb = Number(((formantBandsDb[0] + formantBandsDb[1]) / 2).toFixed(1));
+    const cloneBodyDb = Number(((formantBandsDb[2] + formantBandsDb[3]) / 2).toFixed(1));
+    const cloneClarityDb = Number(((formantBandsDb[4] + formantBandsDb[5]) / 2).toFixed(1));
 
-    // 4. Chọn giọng nền và mã người nói khớp nhất từ 65 giọng Việt tích hợp
+    // 4. Chọn giọng nền gần nhất trong danh mục người nói VIVOS / VAIS
     let baseVoice: BaseVoiceId;
     let cloneSpeakerId: number;
 
-    if (gender === 'Nam') {
-      if (detectedPitchHz < 126) {
-        baseVoice = 'vi_vivos_male_deep';
-        cloneSpeakerId = 3;
-      } else if (detectedPitchHz < 146) {
-        baseVoice = 'vi_vivos_male_clear';
-        cloneSpeakerId = region.includes('Nam') ? 7 : 0;
-      } else {
-        baseVoice = 'vi_vivos_male_clear';
-        cloneSpeakerId = 14;
-      }
+    if (gender === 'Nữ' && region.includes('Bắc') && detectedPitchHz >= 202 && detectedPitchHz <= 230) {
+      baseVoice = 'vi_vais_female';
+      cloneSpeakerId = 0;
     } else {
-      if (region.includes('Bắc') && detectedPitchHz >= 195) {
-        baseVoice = 'vi_vais_female';
-        cloneSpeakerId = 0;
-      } else if (detectedPitchHz < 195) {
-        baseVoice = 'vi_25h_female';
-        cloneSpeakerId = 22;
-      } else {
-        baseVoice = 'vi_vivos_female_fast';
-        cloneSpeakerId = 12;
+      const regionTag = region.includes('Nam') ? 'Nam' : region.includes('Trung') ? 'Trung' : 'Bắc';
+      const candidates = VIVOS_MATCH_CATALOG.filter((c) => c.gender === gender);
+      let best = candidates[0];
+      let bestScore = Infinity;
+      for (const c of candidates) {
+        const pitchDiff = Math.abs(c.pitchHz - detectedPitchHz);
+        const regionBonus = c.regionHint === regionTag ? -12 : 0;
+        const score = pitchDiff + regionBonus;
+        if (score < bestScore) {
+          bestScore = score;
+          best = c;
+        }
       }
+      baseVoice = best.baseVoice;
+      cloneSpeakerId = best.speakerId;
     }
 
     const baseSpec = OFFLINE_VOICE_SPECS[baseVoice];
     const rawSemi = 12 * Math.log2(detectedPitchHz / baseSpec.refPitchHz);
-    const clonePitchOffset = Number(Math.max(-3.2, Math.min(3.2, rawSemi)).toFixed(1));
+    const clonePitchOffset = Number(Math.max(-3.0, Math.min(3.0, rawSemi)).toFixed(1));
 
     const pitchDesc =
       gender === 'Nam'
         ? detectedPitchHz < 125
-          ? 'trầm ấm'
+          ? 'nam trầm ấm'
           : detectedPitchHz < 150
-          ? 'nam trung rõ ràng'
-          : 'sáng, dứt khoát'
+          ? 'nam trung vang rõ'
+          : 'nam sáng, dứt khoát'
         : detectedPitchHz < 195
         ? 'nữ trầm ấm, truyền cảm'
         : detectedPitchHz < 225
         ? 'nữ trung chuẩn phát thanh'
         : 'nữ thanh sáng';
 
-    const acousticSummary = `Âm sắc ${pitchDesc} (F0: ${detectedPitchHz} Hz) · Nhịp đọc ${cloneSpeedScale.toFixed(
+    const acousticSummary = `Âm sắc ${pitchDesc} (F0: ${detectedPitchHz} Hz) · Nhịp ${cloneSpeedScale.toFixed(
       2
-    )}x · Đã trích xuất đặc trưng giọng (${durationSec}s)`;
+    )}x · Phổ 6 băng (${durationSec}s mẫu)`;
 
     return {
       baseVoice,
@@ -500,8 +473,9 @@ export async function analyzeVoiceSampleOffline(
       cloneWarmthDb,
       cloneBodyDb,
       cloneClarityDb,
+      formantBandsDb,
       acousticSummary,
-      stylePrompt: `Nhân bản âm sắc ${gender} · ${region} · F0 ${detectedPitchHz}Hz`,
+      stylePrompt: `Nhân bản 6 băng ${gender} · ${region} · F0 ${detectedPitchHz}Hz`,
     };
   } finally {
     ctx.close().catch(() => {});
@@ -509,20 +483,16 @@ export async function analyzeVoiceSampleOffline(
 }
 
 /**
- * Áp dụng bộ lọc cộng hưởng 3 dải âm sắc (Warmth / Body / Clarity) của giọng nhân bản.
+ * Chuỗi xử lý hậu kỳ chuẩn phòng thu phát thanh + tái tạo âm sắc 6 băng cho giọng nhân bản.
+ * - Lọc cắt trầm 80Hz khử ù nền
+ * - 6 băng cộng hưởng (hoặc 3 băng nâng chuẩn phát thanh)
+ * - Nén động lực phát thanh dịu 2.6:1 giúp âm lượng đều, rõ chữ
  */
-async function applyClonedVoiceTimbreDsp(
+export async function applyBroadcastMasteringAndCloneDsp(
   pcm: Float32Array,
   sampleRate: number,
-  profile: ClonedVoiceProfile
+  profile?: ClonedVoiceProfile | null
 ): Promise<Float32Array> {
-  const warmth = profile.cloneWarmthDb ?? 0;
-  const body = profile.cloneBodyDb ?? 0;
-  const clarity = profile.cloneClarityDb ?? 0;
-  if (Math.abs(warmth) < 0.25 && Math.abs(body) < 0.25 && Math.abs(clarity) < 0.25) {
-    return pcm;
-  }
-
   try {
     const offline = new OfflineAudioContext(1, pcm.length, sampleRate);
     const buffer = offline.createBuffer(1, pcm.length, sampleRate);
@@ -531,36 +501,95 @@ async function applyClonedVoiceTimbreDsp(
     const src = offline.createBufferSource();
     src.buffer = buffer;
 
-    const lowShelf = offline.createBiquadFilter();
-    lowShelf.type = 'lowshelf';
-    lowShelf.frequency.value = 190;
-    lowShelf.gain.value = warmth;
+    let lastNode: AudioNode = src;
 
-    const midPeak = offline.createBiquadFilter();
-    midPeak.type = 'peaking';
-    midPeak.frequency.value = 1100;
-    midPeak.Q.value = 1.1;
-    midPeak.gain.value = body;
+    // 1. Lọc cắt tần số thấp < 78Hz (khử tiếng ù và gió micro)
+    const hpf = offline.createBiquadFilter();
+    hpf.type = 'highpass';
+    hpf.frequency.value = 78;
+    hpf.Q.value = 0.7;
+    lastNode.connect(hpf);
+    lastNode = hpf;
 
-    const highShelf = offline.createBiquadFilter();
-    highShelf.type = 'highshelf';
-    highShelf.frequency.value = 3600;
-    highShelf.gain.value = clarity;
+    // 2. Nếu có hồ sơ giọng nhân bản, áp dụng bộ lọc 6 băng cộng hưởng thực + bù tinh chỉnh của người dùng
+    if (profile) {
+      const bands = profile.formantBandsDb;
+      if (bands && bands.length === 6) {
+        const extraWarmth = (profile.cloneWarmthDb ?? 0) - (bands[0] + bands[1]) / 2;
+        const extraBody = (profile.cloneBodyDb ?? 0) - (bands[2] + bands[3]) / 2;
+        const extraClarity = (profile.cloneClarityDb ?? 0) - (bands[4] + bands[5]) / 2;
+        const adjustments = [
+          bands[0] + extraWarmth * 0.7,
+          bands[1] + extraWarmth * 0.7,
+          bands[2] + extraBody * 0.7,
+          bands[3] + extraBody * 0.7,
+          bands[4] + extraClarity * 0.7,
+          bands[5] + extraClarity * 0.7,
+        ];
 
+        FORMANT_BAND_FREQS.forEach((freq, idx) => {
+          const gainDb = Math.max(-5.5, Math.min(5.5, adjustments[idx]));
+          if (Math.abs(gainDb) < 0.2) return;
+          const eq = offline.createBiquadFilter();
+          eq.type = idx === 0 ? 'lowshelf' : idx === 5 ? 'highshelf' : 'peaking';
+          eq.frequency.value = freq;
+          eq.Q.value = 1.15;
+          eq.gain.value = gainDb;
+          lastNode.connect(eq);
+          lastNode = eq;
+        });
+      } else {
+        const warmth = profile.cloneWarmthDb ?? 0;
+        const body = profile.cloneBodyDb ?? 0;
+        const clarity = profile.cloneClarityDb ?? 0;
+        if (Math.abs(warmth) >= 0.2) {
+          const f = offline.createBiquadFilter();
+          f.type = 'lowshelf';
+          f.frequency.value = 190;
+          f.gain.value = warmth;
+          lastNode.connect(f);
+          lastNode = f;
+        }
+        if (Math.abs(body) >= 0.2) {
+          const f = offline.createBiquadFilter();
+          f.type = 'peaking';
+          f.frequency.value = 1100;
+          f.Q.value = 1.1;
+          f.gain.value = body;
+          lastNode.connect(f);
+          lastNode = f;
+        }
+        if (Math.abs(clarity) >= 0.2) {
+          const f = offline.createBiquadFilter();
+          f.type = 'highshelf';
+          f.frequency.value = 3400;
+          f.gain.value = clarity;
+          lastNode.connect(f);
+          lastNode = f;
+        }
+      }
+    } else {
+      // Nâng nhẹ độ sáng phụ âm tiếng Việt chuẩn phát thanh (+1.2dB tại 2.8kHz)
+      const presence = offline.createBiquadFilter();
+      presence.type = 'peaking';
+      presence.frequency.value = 2800;
+      presence.Q.value = 1.2;
+      presence.gain.value = 1.2;
+      lastNode.connect(presence);
+      lastNode = presence;
+    }
+
+    // 3. Nén động lực phát thanh nhẹ để giọng đều, êm tai trên hệ thống loa truyền thanh
     const comp = offline.createDynamicsCompressor();
-    comp.threshold.value = -16;
-    comp.knee.value = 12;
-    comp.ratio.value = 3;
-    comp.attack.value = 0.005;
-    comp.release.value = 0.12;
-
-    src.connect(lowShelf);
-    lowShelf.connect(midPeak);
-    midPeak.connect(highShelf);
-    highShelf.connect(comp);
+    comp.threshold.value = -17;
+    comp.knee.value = 10;
+    comp.ratio.value = 2.6;
+    comp.attack.value = 0.006;
+    comp.release.value = 0.11;
+    lastNode.connect(comp);
     comp.connect(offline.destination);
-    src.start(0);
 
+    src.start(0);
     const rendered = await offline.startRendering();
     return new Float32Array(rendered.getChannelData(0));
   } catch {
@@ -569,8 +598,31 @@ async function applyClonedVoiceTimbreDsp(
 }
 
 // =========================================================================
-// CHUẨN HÓA VĂN BẢN TIẾNG VIỆT & TỔNG HỢP GIỌNG NÓI NỘI BỘ 100% OFFLINE
+// CHUẨN HÓA VĂN BẢN PHÁT THANH TIẾNG VIỆT & TÁCH CÂU TỐI ƯU
 // =========================================================================
+
+const ROMAN_MAP: Record<string, string> = {
+  I: '1',
+  II: '2',
+  III: '3',
+  IV: '4',
+  V: '5',
+  VI: '6',
+  VII: '7',
+  VIII: '8',
+  IX: '9',
+  X: '10',
+  XI: '11',
+  XII: '12',
+  XIII: '13',
+  XIV: '14',
+  XV: '15',
+  XVI: '16',
+  XVII: '17',
+  XVIII: '18',
+  XIX: '19',
+  XX: '20',
+};
 
 export function normalizeVietnameseForTts(raw: string): string {
   let text = raw
@@ -580,6 +632,13 @@ export function normalizeVietnameseForTts(raw: string): string {
     .replace(/[‘’‚‛]/g, "'")
     .replace(/[—–]/g, ', ');
 
+  // Chuyển số La Mã đứng sau các từ khóa nghiệp vụ phát thanh (VD: Đại hội XIV, Quân khu IV, Quý III)
+  text = text.replace(
+    /\b(Đại hội|Quân khu|Quân đoàn|Sư đoàn|Lữ đoàn|Trung đoàn|Tiểu đoàn|Quý|Tháng|Phần|Mục|Chương|Khoản|lần thứ|khóa)\s+(XX|XIX|XVIII|XVII|XVI|XV|XIV|XIII|XII|XI|IX|VIII|VII|VI|IV|III|II|X|V|I)\b/gi,
+    (_, prefix: string, roman: string) => `${prefix} ${ROMAN_MAP[roman.toUpperCase()] || roman}`
+  );
+
+  // Ngày tháng năm & giờ phút
   text = text.replace(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/g, '$1 tháng $2 năm $3');
   text = text.replace(/\b(\d{1,2})\/(\d{1,2})\b/g, '$1 tháng $2');
   text = text.replace(/\b(\d{1,2})[h:](\d{2})\b/gi, (_, h: string, m: string) => {
@@ -587,24 +646,46 @@ export function normalizeVietnameseForTts(raw: string): string {
     const min = Number(m);
     return min === 0 ? `${hour} giờ` : `${hour} giờ ${min} phút`;
   });
-  text = text.replace(/(\d+)\s*%/g, '$1 phần trăm');
+
+  // Bỏ dấu chấm ngăn cách hàng nghìn trong số tiền/số liệu (VD: 1.500.000 -> 1500000)
+  text = text.replace(/\b(\d{1,3})(?:\.(\d{3}))+\b/g, (match) => match.replace(/\./g, ''));
+
+  // Số thập phân dấu phẩy (VD: 8,5% -> 8 phẩy 5 phần trăm)
+  text = text.replace(/\b(\d+),(\d+)\b/g, '$1 phẩy $2');
+
+  // Đơn vị tiền tệ và phần trăm
+  text = text.replace(/(\d+)\s*(?:VNĐ|VND|đồng|đ)\b/gi, '$1 đồng');
+  text = text.replace(/(\d+(?:\s+phẩy\s+\d+)?)\s*%/g, '$1 phần trăm');
   text = text.replace(/\b(\d{4})\s*-\s*(\d{4})\b/g, '$1 đến $2');
 
+  // Từ viết tắt quân sự, hành chính, phát thanh phổ biến
   const replacements: Array<[RegExp, string]> = [
+    [/\bTP\.\s*HCM\b/gi, 'Thành phố Hồ Chí Minh'],
     [/\bTP\.\s*/g, 'Thành phố '],
+    [/\bTT\.\s*/g, 'Thị trấn '],
+    [/\bĐ\/c\b/gi, 'đồng chí'],
     [/\bUBND\b/g, 'Ủy ban nhân dân'],
     [/\bHĐND\b/g, 'Hội đồng nhân dân'],
+    [/\bUBMTTQ\b/g, 'Ủy ban Mặt trận Tổ quốc'],
     [/\bQĐND\b/g, 'Quân đội nhân dân'],
     [/\bCHXHCN\b/g, 'Cộng hòa xã hội chủ nghĩa'],
     [/\bLLVT\b/g, 'Lực lượng vũ trang'],
+    [/\bBQP\b/g, 'Bộ Quốc phòng'],
+    [/\bTCCT\b/g, 'Tổng cục Chính trị'],
     [/\bBCH\b/g, 'Ban chỉ huy'],
+    [/\bCBCNV\b/g, 'cán bộ công nhân viên'],
+    [/\bQP-AN\b/g, 'quốc phòng an ninh'],
+    [/\bANTT\b/g, 'an ninh trật tự'],
     [/\bPCCC\b/g, 'phòng cháy chữa cháy'],
     [/\bATGT\b/g, 'an toàn giao thông'],
     [/\bCSGT\b/g, 'cảnh sát giao thông'],
     [/\bVSATTP\b/g, 'vệ sinh an toàn thực phẩm'],
+    [/\bGD&ĐT\b/g, 'giáo dục và đào tạo'],
+    [/\bCNTT\b/g, 'công nghệ thông tin'],
+    [/\bBHXH\b/g, 'bảo hiểm xã hội'],
+    [/\bBHYT\b/g, 'bảo hiểm y tế'],
     [/\bTW\b/g, 'Trung ương'],
     [/\bVOV\b/g, 'Đài Tiếng nói Việt Nam'],
-    [/\bTT\.\s*/g, 'Thị trấn '],
   ];
   for (const [pattern, replacement] of replacements) {
     text = text.replace(pattern, replacement);
@@ -613,12 +694,12 @@ export function normalizeVietnameseForTts(raw: string): string {
   return text.replace(/[ \t]+/g, ' ').trim();
 }
 
-interface TextChunk {
+export interface TextChunk {
   text: string;
   pauseMs: number;
 }
 
-export function splitVietnameseSentences(raw: string, maxChars = 175): TextChunk[] {
+export function splitVietnameseSentences(raw: string, maxChars = 155): TextChunk[] {
   const normalized = normalizeVietnameseForTts(raw);
   if (!normalized) return [];
 
@@ -639,9 +720,12 @@ export function splitVietnameseSentences(raw: string, maxChars = 175): TextChunk
     for (let sIdx = 0; sIdx < sentences.length; sIdx++) {
       const sentence = sentences[sIdx];
       const isLastSentenceInPara = sIdx === sentences.length - 1;
-      const basePause = isLastSentenceInPara ? 390 : 250;
+      const basePause = isLastSentenceInPara ? 420 : 250;
 
-      if (sentence.length <= maxChars) {
+      // Câu đầu tiên giữ ngắn (<= 115 ký tự) để phát nối tiếp tức thì dưới 1 giây
+      const chunkLimit = chunks.length === 0 ? Math.min(maxChars, 115) : maxChars;
+
+      if (sentence.length <= chunkLimit) {
         chunks.push({ text: sentence, pauseMs: basePause });
         continue;
       }
@@ -649,9 +733,10 @@ export function splitVietnameseSentences(raw: string, maxChars = 175): TextChunk
       const clauses = sentence.split(/(?<=[,;:])\s+/);
       let current = '';
       for (const clause of clauses) {
+        const limit = chunks.length === 0 ? Math.min(maxChars, 115) : maxChars;
         if (!current) {
           current = clause;
-        } else if (current.length + 1 + clause.length <= maxChars) {
+        } else if (current.length + 1 + clause.length <= limit) {
           current += ` ${clause}`;
         } else {
           chunks.push({ text: current.trim(), pauseMs: 145 });
@@ -681,87 +766,18 @@ export function splitVietnameseSentences(raw: string, maxChars = 175): TextChunk
   return chunks;
 }
 
-async function phonemizeBatch(
-  chunks: TextChunk[],
-  espeakVoice: string,
-  assets: { wasm: ArrayBuffer; data: ArrayBuffer }
-): Promise<number[][]> {
-  const inputPayload = JSON.stringify(chunks.map((c) => ({ text: c.text })));
-  const results: number[][] = [];
-
-  const mod = await createPiperPhonemize({
-    wasmBinary: assets.wasm.slice(0),
-    getPreloadedPackage: () => assets.data.slice(0),
-    locateFile: (file: string) => {
-      if (file.endsWith('.wasm')) return '/tts-engine/piper_phonemize.wasm';
-      if (file.endsWith('.data')) return '/tts-engine/piper_phonemize.data';
-      return file;
-    },
-    print: (line: string) => {
-      try {
-        const parsed = JSON.parse(line) as { phoneme_ids?: number[] };
-        if (Array.isArray(parsed.phoneme_ids)) {
-          results.push(parsed.phoneme_ids);
-        }
-      } catch {
-        // Bỏ qua dòng log không phải JSON
-      }
-    },
-    printErr: () => {
-      // Bỏ qua cảnh báo nội bộ không ảnh hưởng tổng hợp
-    },
-  });
-
-  mod.callMain([
-    '-l',
-    espeakVoice || 'vi',
-    '--input',
-    inputPayload,
-    '--espeak_data',
-    '/espeak-ng-data',
-  ]);
-
-  if (results.length === 0) {
-    throw new Error('Không thể phân tích âm vị tiếng Việt cho văn bản này.');
-  }
-  return results;
-}
-
-function trimAndSmoothChunkPcm(pcm: Float32Array, sampleRate: number): Float32Array {
-  const threshold = 0.0025;
-  const padSamples = Math.floor(sampleRate * 0.018);
-
-  let start = 0;
-  while (start < pcm.length && Math.abs(pcm[start]) < threshold) start++;
-  let end = pcm.length - 1;
-  while (end > start && Math.abs(pcm[end]) < threshold) end--;
-
-  start = Math.max(0, start - padSamples);
-  end = Math.min(pcm.length, end + padSamples + 1);
-  if (end <= start) return pcm;
-
-  const sliced = pcm.slice(start, end);
-  const fadeSamples = Math.min(Math.floor(sampleRate * 0.012), Math.floor(sliced.length / 4));
-  for (let i = 0; i < fadeSamples; i++) {
-    const gain = 0.5 * (1 - Math.cos((Math.PI * i) / fadeSamples));
-    sliced[i] *= gain;
-    sliced[sliced.length - 1 - i] *= gain;
-  }
-  return sliced;
-}
-
-function normalizePcmPeak(pcm: Float32Array, targetPeak = 0.9): Float32Array {
+function normalizePcmPeak(pcm: Float32Array, targetPeak = 0.91): Float32Array {
   let maxAbs = 0;
   for (let i = 0; i < pcm.length; i++) {
     const v = Math.abs(pcm[i]);
     if (v > maxAbs) maxAbs = v;
   }
   if (maxAbs < 1e-5) return pcm;
-  const gain = Math.min(2.2, targetPeak / maxAbs);
+  const gain = Math.min(2.4, targetPeak / maxAbs);
   const out = new Float32Array(pcm.length);
   for (let i = 0; i < pcm.length; i++) {
     const s = pcm[i] * gain;
-    out[i] = Math.abs(s) > 0.96 ? Math.tanh(s) : s;
+    out[i] = Math.abs(s) > 0.94 ? Math.tanh(s) : s;
   }
   return out;
 }
@@ -799,21 +815,6 @@ function encodeMonoWav(pcm: Float32Array, sampleRate: number): Blob {
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
-function resamplePitchPcm(pcm: Float32Array, factor: number): Float32Array {
-  if (Math.abs(factor - 1) < 0.008) return pcm;
-  const outLen = Math.max(1, Math.floor(pcm.length / factor));
-  const out = new Float32Array(outLen);
-  for (let i = 0; i < outLen; i++) {
-    const pos = i * factor;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const s0 = pcm[idx] ?? 0;
-    const s1 = pcm[Math.min(pcm.length - 1, idx + 1)] ?? s0;
-    out[i] = s0 + (s1 - s0) * frac;
-  }
-  return out;
-}
-
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -823,9 +824,79 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-function yieldToUi(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
+// =========================================================================
+// TRÌNH PHÁT NỐI TIẾP TỨC THÌ (STREAMING PLAYBACK < 1 GIÂY)
+// =========================================================================
+
+class StreamingChunkAudioPlayer {
+  private ctx: AudioContext | null = null;
+  private nextStartTime = 0;
+  private sources: AudioBufferSourceNode[] = [];
+  private closed = false;
+
+  enqueue(pcm: Float32Array, sampleRate: number, pauseMs: number, onStart?: () => void) {
+    if (this.closed) return;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!this.ctx) {
+      this.ctx = new AudioCtx();
+      this.nextStartTime = this.ctx.currentTime + 0.04;
+    }
+    if (this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
+
+    const normalized = normalizePcmPeak(pcm, 0.88);
+    const audioBuf = this.ctx.createBuffer(1, normalized.length, sampleRate);
+    audioBuf.getChannelData(0).set(normalized);
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(this.ctx.destination);
+
+    const startAt = Math.max(this.ctx.currentTime + 0.03, this.nextStartTime);
+    const delayMs = Math.max(0, (startAt - this.ctx.currentTime) * 1000);
+    if (onStart) {
+      window.setTimeout(() => {
+        if (!this.closed) onStart();
+      }, delayMs);
+    }
+
+    src.start(startAt);
+    this.sources.push(src);
+    this.nextStartTime = startAt + audioBuf.duration + pauseMs / 1000;
+  }
+
+  stop() {
+    this.closed = true;
+    for (const s of this.sources) {
+      try {
+        s.stop();
+      } catch {
+        // ignore
+      }
+    }
+    this.sources = [];
+    if (this.ctx) {
+      this.ctx.close().catch(() => {});
+      this.ctx = null;
+    }
+  }
 }
+
+let activeStreamPlayer: StreamingChunkAudioPlayer | null = null;
+
+export function stopStreamingPlayback(): void {
+  if (activeStreamPlayer) {
+    activeStreamPlayer.stop();
+    activeStreamPlayer = null;
+  }
+}
+
+// =========================================================================
+// HÀM TỔNG HỢP CHÍNH (CHẠY TRÊN WORKER NỀN + HỖ TRỢ STREAMING TỨC THÌ)
+// =========================================================================
 
 export async function synthesizeOfflineNeuralTts(options: {
   text: string;
@@ -833,13 +904,29 @@ export async function synthesizeOfflineNeuralTts(options: {
   clonedProfile?: ClonedVoiceProfile | null;
   speed?: number;
   pitchSemitones?: number;
+  qualityMode?: TtsQualityMode;
+  streamPlayback?: boolean;
   onProgress?: (p: OfflineTtsProgress) => void;
+  onSpeakingSentence?: (info: { index: number; total: number; text: string }) => void;
 }): Promise<OfflineTtsResult> {
   const startedAt = performance.now();
+  let firstChunkMs: number | undefined;
+
   const resolvedVoiceId = resolveOfflineVoiceId(
     options.clonedProfile ? options.clonedProfile.baseVoice : options.voiceId
   );
   const spec = OFFLINE_VOICE_SPECS[resolvedVoiceId];
+
+  // Cho phép chế độ "Siêu nhanh" chuyển sang mô hình VIVOS nhẹ 27MB (nhanh gấp ~2.5 lần)
+  const effectiveModelId: OfflineModelId =
+    options.qualityMode === 'fast' && spec.modelId === 'vi_VN-vais1000-medium'
+      ? 'vi_VN-vivos-x_low'
+      : spec.modelId;
+  const effectiveSpeakerId =
+    options.clonedProfile?.cloneSpeakerId ??
+    (effectiveModelId === 'vi_VN-vivos-x_low' && spec.modelId === 'vi_VN-vais1000-medium'
+      ? 12
+      : spec.speakerId);
 
   const chunks = splitVietnameseSentences(options.text);
   if (chunks.length === 0) {
@@ -852,103 +939,95 @@ export async function synthesizeOfflineNeuralTts(options: {
   const totalPitchSemitones = Math.max(-5, Math.min(5, (options.pitchSemitones ?? 0) + clonePitch));
   const pitchFactor = Math.pow(2, totalPitchSemitones / 18);
 
-  const [assets, { session, config }] = await Promise.all([
-    loadPhonemizerAssets(options.onProgress),
-    ensureModelLoaded(spec.modelId, options.onProgress),
-  ]);
-
-  options.onProgress?.({
-    phase: 'phonemize',
-    percent: 66,
-    message: options.clonedProfile
-      ? `Đang áp dụng ngữ điệu giọng nhân bản "${options.clonedProfile.name}"...`
-      : 'Đang phân tích ngữ điệu & thanh điệu tiếng Việt...',
-  });
-  await yieldToUi();
-
-  const phonemeBatches = await phonemizeBatch(chunks, config.espeak?.voice || 'vi', assets);
-  const sampleRate = config.audio?.sample_rate || 22050;
-  const baseLength = spec.baseLengthScale || config.inference?.length_scale || 1.0;
-  const effectiveLengthScale = Math.max(0.55, Math.min(1.75, (baseLength / speed) * pitchFactor));
-  const noiseScale = spec.noiseScale ?? config.inference?.noise_scale ?? 0.667;
-  const noiseW = spec.noiseW ?? config.inference?.noise_w ?? 0.8;
-  const hasSpeakers = Boolean(
-    (config.speaker_id_map && Object.keys(config.speaker_id_map).length > 0) ||
-      (config.num_speakers && config.num_speakers > 1)
-  );
-  const maxSpeakerIdx = Math.max(
-    0,
-    (config.num_speakers || Object.keys(config.speaker_id_map || {}).length || 1) - 1
-  );
-  const desiredSpeaker = options.clonedProfile?.cloneSpeakerId ?? spec.speakerId;
-  const safeSpeakerId = Math.max(0, Math.min(desiredSpeaker, maxSpeakerIdx));
+  stopStreamingPlayback();
+  const streamPlayer = options.streamPlayback ? new StreamingChunkAudioPlayer() : null;
+  if (streamPlayer) activeStreamPlayer = streamPlayer;
 
   const renderedSegments: Array<{ pcm: Float32Array; pauseSamples: number }> = [];
   let totalSamples = 0;
+  let finalSampleRate = 22050;
+  let finalModelId: OfflineModelId = effectiveModelId;
 
-  for (let i = 0; i < phonemeBatches.length; i++) {
-    const ids = phonemeBatches[i];
-    if (!ids || ids.length === 0) continue;
+  const requestId = nextRequestId++;
+  const worker = getOrCreateTtsWorker();
 
-    const pct = Math.round(68 + ((i + 0.3) / phonemeBatches.length) * 24);
-    options.onProgress?.({
-      phase: 'synthesize',
-      percent: pct,
-      message: `Đang tạo giọng nói (đoạn ${i + 1}/${phonemeBatches.length})...`,
+  await new Promise<void>((resolve, reject) => {
+    activeRequests.set(requestId, {
+      onProgress: options.onProgress,
+      onChunk: async ({ index, total, text, pcm, sampleRate, pauseMs }) => {
+        if (firstChunkMs === undefined) {
+          firstChunkMs = Math.round(performance.now() - startedAt);
+        }
+        finalSampleRate = sampleRate;
+        const pauseSamples = Math.floor((sampleRate * pauseMs) / 1000);
+        renderedSegments[index] = { pcm, pauseSamples };
+        totalSamples += pcm.length + pauseSamples;
+
+        if (streamPlayer) {
+          // Áp dụng nhanh bộ lọc âm sắc cho từng câu phát nối tiếp ngay lập tức
+          const masteredChunk = options.clonedProfile
+            ? await applyBroadcastMasteringAndCloneDsp(pcm, sampleRate, options.clonedProfile)
+            : pcm;
+          streamPlayer.enqueue(masteredChunk, sampleRate, pauseMs, () => {
+            options.onSpeakingSentence?.({ index, total, text });
+          });
+        }
+      },
+      onDone: ({ sampleRate, modelId }) => {
+        finalSampleRate = sampleRate;
+        finalModelId = modelId;
+        resolve();
+      },
+      onError: (err) => {
+        streamPlayer?.stop();
+        reject(err);
+      },
     });
-    await yieldToUi();
 
-    const inputBigInt = BigInt64Array.from(ids, (n) => BigInt(n));
-    const feeds: Record<string, ort.Tensor> = {
-      input: new ort.Tensor('int64', inputBigInt, [1, ids.length]),
-      input_lengths: new ort.Tensor('int64', BigInt64Array.from([BigInt(ids.length)]), [1]),
-      scales: new ort.Tensor('float32', new Float32Array([noiseScale, effectiveLengthScale, noiseW]), [3]),
-    };
-    if (hasSpeakers) {
-      feeds.sid = new ort.Tensor('int64', BigInt64Array.from([BigInt(safeSpeakerId)]), [1]);
-    }
+    worker.postMessage({
+      type: 'synthesize',
+      requestId,
+      modelId: effectiveModelId,
+      chunks,
+      speakerId: effectiveSpeakerId,
+      baseLengthScale: spec.baseLengthScale,
+      speed,
+      pitchFactor,
+      noiseScale: spec.noiseScale,
+      noiseW: spec.noiseW,
+      voiceDisplayHint: options.clonedProfile?.name,
+    });
+  });
 
-    const outputs = await session.run(feeds);
-    const outTensor = outputs.output ?? Object.values(outputs)[0];
-    const rawFloat = outTensor.data as Float32Array;
-    let processed = trimAndSmoothChunkPcm(rawFloat, sampleRate);
-    if (Math.abs(pitchFactor - 1) >= 0.008) {
-      processed = resamplePitchPcm(processed, pitchFactor);
-    }
-
-    const pauseMs = i < phonemeBatches.length - 1 ? (chunks[i]?.pauseMs ?? 250) : 120;
-    const pauseSamples = Math.floor((sampleRate * pauseMs) / 1000);
-    renderedSegments.push({ pcm: processed, pauseSamples });
-    totalSamples += processed.length + pauseSamples;
-  }
-
-  const leadSilence = Math.floor(sampleRate * 0.05);
+  const leadSilence = Math.floor(finalSampleRate * 0.04);
   let stitched: Float32Array = new Float32Array(leadSilence + totalSamples);
   let cursor = leadSilence;
   for (const seg of renderedSegments) {
+    if (!seg) continue;
     stitched.set(seg.pcm, cursor);
     cursor += seg.pcm.length + seg.pauseSamples;
   }
 
-  if (options.clonedProfile) {
-    options.onProgress?.({
-      phase: 'clone_dsp',
-      percent: 94,
-      message: `Đang tái tạo âm sắc nhân bản "${options.clonedProfile.name}"...`,
-    });
-    stitched = await applyClonedVoiceTimbreDsp(stitched, sampleRate, options.clonedProfile);
-  }
+  options.onProgress?.({
+    phase: 'clone_dsp',
+    percent: 94,
+    message: options.clonedProfile
+      ? `Đang hoàn thiện âm sắc nhân bản 6 băng "${options.clonedProfile.name}"...`
+      : 'Đang hậu kỳ âm thanh chuẩn phát thanh...',
+  });
+
+  stitched = await applyBroadcastMasteringAndCloneDsp(stitched, finalSampleRate, options.clonedProfile);
 
   options.onProgress?.({
     phase: 'finalize',
     percent: 98,
-    message: 'Đang chuẩn hóa âm lượng phát thanh...',
+    message: 'Đang đóng gói tệp âm thanh WAV chất lượng cao...',
   });
 
-  const normalized = normalizePcmPeak(stitched, 0.9);
-  const wavBlob = encodeMonoWav(normalized, sampleRate);
+  const normalized = normalizePcmPeak(stitched, 0.91);
+  const wavBlob = encodeMonoWav(normalized, finalSampleRate);
   const dataUrl = await blobToDataUrl(wavBlob);
-  const durationSec = normalized.length / sampleRate;
+  const durationSec = normalized.length / finalSampleRate;
 
   options.onProgress?.({
     phase: 'finalize',
@@ -961,7 +1040,8 @@ export async function synthesizeOfflineNeuralTts(options: {
     dataUrl,
     durationSec,
     elapsedMs: Math.round(performance.now() - startedAt),
-    sampleRate,
-    modelId: spec.modelId,
+    firstChunkMs,
+    sampleRate: finalSampleRate,
+    modelId: finalModelId,
   };
 }
