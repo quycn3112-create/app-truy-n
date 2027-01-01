@@ -1,7 +1,28 @@
-const { app, BrowserWindow, Menu, shell } = require('electron');
+const { app, BrowserWindow, Menu, shell, net } = require('electron');
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const { synthesizeFreeNeuralVietnamese, prewarmClonedVoiceReference, warmupBingNeuralToken } = require('./neural-tts.cjs');
+const { createEmbeddedGpuManager } = require('./gpu-manager.cjs');
+
+// Cho phép phát âm thanh Radio Online, giọng đọc tức thì và bật tăng tốc WebGPU phần cứng (card tích hợp & card rời)
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+app.commandLine.appendSwitch('enable-unsafe-webgpu');
+app.commandLine.appendSwitch('ignore-gpu-blocklist');
+
+let gpuManager = null;
+function getGpuManager() {
+  if (!gpuManager) {
+    gpuManager = createEmbeddedGpuManager({
+      isElectron: true,
+      scriptPath: path.resolve(__dirname, '..', 'local-gpu-engine', 'gpu_voice_server.py'),
+      workDir: path.join(app.getPath('userData'), 'gpu-engine'),
+      port: 8787,
+    });
+  }
+  return gpuManager;
+}
 
 const DIST_DIR = path.resolve(__dirname, '..', 'dist');
 const ICON_PATH = [
@@ -35,6 +56,307 @@ const MIME_TYPES = {
 let localServer = null;
 let mainWindow = null;
 
+function rewriteM3u8Manifest(text, baseUrl) {
+  return text
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        return line.replace(/URI="([^"]+)"/g, (match, uriVal) => {
+          try {
+            const abs = new URL(uriVal, baseUrl).toString();
+            return `URI="/api/radio/proxy?url=${encodeURIComponent(abs)}"`;
+          } catch {
+            return match;
+          }
+        });
+      }
+      try {
+        const abs = new URL(trimmed, baseUrl).toString();
+        return `/api/radio/proxy?url=${encodeURIComponent(abs)}`;
+      } catch {
+        return line;
+      }
+    })
+    .join('\n');
+}
+
+/**
+ * Dự phòng trực tiếp bằng Node http/https (chấp nhận chuỗi chứng chỉ TLS trung gian thiếu của một số đài phát thanh)
+ * và tự động theo dõi redirect tối đa 5 lần.
+ */
+function openNodeRadioStream(urlStr, abortSignal, redirectsLeft = 5) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(urlStr);
+    } catch (e) {
+      reject(e);
+      return;
+    }
+
+    const isHttps = parsed.protocol === 'https:';
+    const lib = isHttps ? https : http;
+    const reqOptions = {
+      method: 'GET',
+      insecureHTTPParser: true,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        Accept: '*/*',
+        Connection: 'keep-alive',
+        'Icy-MetaData': '0',
+      },
+      timeout: 15000,
+      ...(isHttps ? { rejectUnauthorized: false } : {}),
+    };
+
+    const upstreamReq = lib.request(parsed, reqOptions, (upstreamRes) => {
+      // Hủy timeout ngay sau khi máy chủ đài phản hồi header để luồng MP3 phát trực tiếp không bị ngắt sau 15 giây!
+      upstreamReq.setTimeout(0);
+      if (upstreamRes.socket) {
+        try {
+          upstreamRes.socket.setTimeout(0);
+        } catch {
+          // ignore
+        }
+      }
+
+      const status = upstreamRes.statusCode || 0;
+      const location = upstreamRes.headers.location;
+      if (status >= 300 && status < 400 && location && redirectsLeft > 0) {
+        upstreamRes.resume();
+        if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
+        const nextUrl = new URL(location, parsed).toString();
+        openNodeRadioStream(nextUrl, abortSignal, redirectsLeft - 1).then(resolve, reject);
+        return;
+      }
+      upstreamRes.once('close', () => {
+        if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
+      });
+      resolve({
+        status,
+        finalUrl: parsed.toString(),
+        headers: upstreamRes.headers,
+        stream: upstreamRes,
+      });
+    });
+
+    const onAbort = () => {
+      try {
+        upstreamReq.destroy();
+      } catch {
+        // ignore
+      }
+      reject(new Error('Aborted'));
+    };
+
+    if (abortSignal) {
+      if (abortSignal.aborted) {
+        onAbort();
+        return;
+      }
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    upstreamReq.on('timeout', () => {
+      upstreamReq.destroy(new Error('Hết thời gian kết nối tới máy chủ đài phát thanh'));
+    });
+
+    upstreamReq.on('error', (err) => {
+      if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+
+    upstreamReq.end();
+  });
+}
+
+function readNodeStreamToText(nodeStream) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    nodeStream.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    nodeStream.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    nodeStream.on('error', reject);
+  });
+}
+
+async function handleRadioProxy(reqUrl, res, reqMethod = 'GET') {
+  const targetRaw = String(reqUrl.searchParams.get('url') || '').trim();
+  let targetUrl;
+  try {
+    targetUrl = new URL(targetRaw);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
+    res.end(JSON.stringify({ error: 'Đường dẫn stream không hợp lệ.' }));
+    return;
+  }
+  if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
+    res.end(JSON.stringify({ error: 'Chỉ hỗ trợ giao thức HTTP/HTTPS.' }));
+    return;
+  }
+
+  const abortController = new AbortController();
+  // Lắng nghe đóng kết nối trên `res` (KHÔNG phải `req`, vì `req` emit 'close' ngay khi đọc xong GET header trên Node 22)
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  });
+
+  // Bước 1 (ƯU TIÊN): Dùng Node http/https trực tiếp (vượt lỗi chứng chỉ trung gian TLS của máy chủ VOV/FM Việt Nam,
+  // hỗ trợ cả Icecast ICY 200 OK và truyền trực tiếp luồng stream nhị phân không timeout trong bản .exe)
+  let primaryErr = null;
+  try {
+    const result = await openNodeRadioStream(targetUrl.toString(), abortController.signal);
+    if (result.status >= 200 && result.status < 300) {
+      const contentType = String(result.headers['content-type'] || 'application/octet-stream');
+      const lowerCt = contentType.toLowerCase();
+      const lowerPath = new URL(result.finalUrl).pathname.toLowerCase();
+
+      if (reqMethod === 'HEAD') {
+        result.stream.destroy();
+        res.writeHead(200, {
+          'Content-Type': lowerCt.includes('mpegurl') || lowerPath.endsWith('.m3u8')
+            ? 'application/vnd.apple.mpegurl; charset=utf-8'
+            : contentType,
+          'Access-Control-Allow-Origin': '*',
+          'Cache-Control': 'no-cache, no-store',
+        });
+        res.end();
+        return;
+      }
+
+      if (lowerCt.includes('mpegurl') || lowerPath.endsWith('.m3u8')) {
+        const text = await readNodeStreamToText(result.stream);
+        const rewritten = rewriteM3u8Manifest(text, result.finalUrl);
+        res.writeHead(200, {
+          'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+          'Cache-Control': 'no-cache, no-store',
+        });
+        res.end(rewritten);
+        return;
+      }
+
+      const outHeaders = {
+        'Content-Type': contentType,
+        'Access-Control-Allow-Origin': '*',
+        'Cache-Control': 'no-cache, no-store',
+        'X-Accel-Buffering': 'no',
+      };
+      if (result.headers['content-length']) {
+        outHeaders['Content-Length'] = String(result.headers['content-length']);
+      }
+      res.writeHead(200, outHeaders);
+      res.flushHeaders();
+      result.stream.on('error', () => {
+        if (!res.writableEnded) res.end();
+      });
+      res.on('close', () => {
+        try {
+          result.stream.destroy();
+        } catch {
+          // ignore
+        }
+      });
+      result.stream.pipe(res);
+      return;
+    }
+    result.stream.resume();
+    primaryErr = new Error(`Máy chủ đài trả về mã ${result.status}`);
+  } catch (err) {
+    if (abortController.signal.aborted || res.headersSent) return;
+    primaryErr = err;
+  }
+
+  // Bước 2 (DỰ PHÒNG): Dùng Electron net.fetch (hỗ trợ máy Windows sau proxy nội bộ/VPN công ty).
+  // Đọc bằng getReader() trực tiếp — tuyệt đối KHÔNG dùng Readable.fromWeb để tránh lỗi mất tiếng trên Electron.
+  try {
+    const fetcher = typeof net?.fetch === 'function' ? net.fetch.bind(net) : fetch;
+    const upstream = await fetcher(targetUrl.toString(), {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        Accept: '*/*',
+      },
+      redirect: 'follow',
+      signal: abortController.signal,
+    });
+
+    if (!upstream.ok || !upstream.body) {
+      throw new Error(`HTTP ${upstream.status}`);
+    }
+
+    const finalUrl = upstream.url || targetUrl.toString();
+    const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
+    const lowerCt = contentType.toLowerCase();
+    const lowerPath = new URL(finalUrl).pathname.toLowerCase();
+
+    if (lowerCt.includes('mpegurl') || lowerPath.endsWith('.m3u8')) {
+      const text = await upstream.text();
+      const rewritten = rewriteM3u8Manifest(text, finalUrl);
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+        'Cache-Control': 'no-cache, no-store',
+      });
+      res.end(rewritten);
+      return;
+    }
+
+    const reader = upstream.body.getReader();
+    const first = await reader.read();
+    if (first.done && !first.value) {
+      throw new Error('Luồng âm thanh trả về rỗng');
+    }
+
+    const headers = {
+      'Content-Type': contentType,
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'no-cache, no-store',
+    };
+    const contentLength = upstream.headers.get('content-length');
+    if (contentLength) headers['Content-Length'] = contentLength;
+
+    res.writeHead(200, headers);
+    res.on('close', () => {
+      try {
+        void reader.cancel();
+      } catch {
+        // ignore
+      }
+    });
+
+    if (first.value && first.value.byteLength > 0) {
+      res.write(Buffer.from(first.value));
+    }
+
+    while (!first.done && !abortController.signal.aborted && !res.destroyed) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        const ok = res.write(Buffer.from(value));
+        if (!ok) {
+          await new Promise((resolve) => res.once('drain', resolve));
+        }
+      }
+    }
+    if (!res.writableEnded) res.end();
+  } catch (fallbackErr) {
+    if (abortController.signal.aborted || res.headersSent) return;
+    const msg =
+      (fallbackErr && fallbackErr.message) ||
+      (primaryErr && primaryErr.message) ||
+      'Không kết nối được luồng phát thanh';
+    res.writeHead(502, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Access-Control-Allow-Origin': '*',
+    });
+    res.end(JSON.stringify({ error: `Lỗi kết nối Radio Online: ${msg}` }));
+  }
+}
+
 function createEmbeddedStaticServer() {
   return new Promise((resolve, reject) => {
     const server = http.createServer(async (req, res) => {
@@ -42,73 +364,168 @@ function createEmbeddedStaticServer() {
         const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
         const pathname = decodeURIComponent(reqUrl.pathname);
 
-        // Hỗ trợ phát Radio Online (VOV1, VOV2, VOV3...) ngay trong bản .exe
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204, {
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, POST, HEAD, OPTIONS',
+            'Access-Control-Allow-Headers': '*',
+          });
+          res.end();
+          return;
+        }
+
+        // Hỗ trợ phát Radio Online (VOV1, VOV2, VOV3, VOV Giao thông, FM Hà Nội...) mượt mà ngay trong bản .exe
         if (pathname === '/api/radio/proxy') {
-          const targetRaw = String(reqUrl.searchParams.get('url') || '').trim();
-          let targetUrl;
+          await handleRadioProxy(reqUrl, res, req.method || 'GET');
+          return;
+        }
+
+        // Quản lý bộ tăng tốc GPU tích hợp sẵn trong phần mềm (.exe — không cần tải .zip hay mở cửa sổ đen)
+        if (pathname === '/api/local-gpu-engine/status' && req.method === 'GET') {
+          const status = await getGpuManager().getStatus();
+          const body = JSON.stringify(status);
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Access-Control-Allow-Origin': '*',
+          });
+          res.end(body);
+          return;
+        }
+
+        if (pathname === '/api/local-gpu-engine/start' && req.method === 'POST') {
+          const chunks = [];
+          for await (const chunk of req) chunks.push(chunk);
+          let payload = {};
           try {
-            targetUrl = new URL(targetRaw);
+            payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
           } catch {
-            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ error: 'Đường dẫn stream không hợp lệ.' }));
-            return;
+            payload = {};
           }
-          if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
-            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ error: 'Chỉ hỗ trợ giao thức HTTP/HTTPS.' }));
-            return;
-          }
+          const mgr = getGpuManager();
+          mgr
+            .setupAndStart({
+              gpuMode: typeof payload.gpuMode === 'string' ? payload.gpuMode : 'auto',
+              forceRestart: Boolean(payload.forceRestart),
+            })
+            .catch(() => {});
+          const status = await mgr.getStatus();
+          const body = JSON.stringify(status);
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Access-Control-Allow-Origin': '*',
+          });
+          res.end(body);
+          return;
+        }
 
+        if (pathname === '/api/local-gpu-engine/stop' && req.method === 'POST') {
+          const mgr = getGpuManager();
+          mgr.stop();
+          const status = await mgr.getStatus();
+          const body = JSON.stringify(status);
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Access-Control-Allow-Origin': '*',
+          });
+          res.end(body);
+          return;
+        }
+
+        // Giọng đọc AI Neural HD 24kHz miễn phí 100% + ưu tiên chạy trực tiếp trên GPU tích hợp/rời của máy nếu đã bật
+        if (pathname === '/api/tts/neural' && req.method === 'POST') {
+          const chunks = [];
+          for await (const chunk of req) chunks.push(chunk);
+          let payload = {};
           try {
-            const upstream = await fetch(targetUrl.toString(), {
-              headers: { 'User-Agent': 'Mozilla/5.0' },
-            });
-            if (!upstream.ok) {
-              res.writeHead(upstream.status || 502, { 'Content-Type': 'application/json; charset=utf-8' });
-              res.end(JSON.stringify({ error: 'Không thể kết nối luồng radio nguồn.' }));
-              return;
-            }
-            const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
-            if (
-              contentType.includes('mpegurl') ||
-              targetUrl.pathname.toLowerCase().endsWith('.m3u8')
-            ) {
-              const text = await upstream.text();
-              const rewritten = text
-                .split(/\r?\n/)
-                .map((line) => {
-                  const trimmed = line.trim();
-                  if (!trimmed || trimmed.startsWith('#')) return line;
-                  try {
-                    const abs = new URL(trimmed, targetUrl).toString();
-                    return `/api/radio/proxy?url=${encodeURIComponent(abs)}`;
-                  } catch {
-                    return line;
-                  }
-                })
-                .join('\n');
-              res.writeHead(200, {
-                'Content-Type': contentType,
-                'Access-Control-Allow-Origin': '*',
-              });
-              res.end(rewritten);
-              return;
-            }
-
-            const buf = Buffer.from(await upstream.arrayBuffer());
-            res.writeHead(200, {
-              'Content-Type': contentType,
+            payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          } catch {
+            payload = {};
+          }
+          const text = String(payload.text || '').trim();
+          if (!text) {
+            const errBody = JSON.stringify({ error: 'Vui lòng nhập văn bản cần đọc.' });
+            res.writeHead(400, {
+              'Content-Type': 'application/json; charset=utf-8',
               'Access-Control-Allow-Origin': '*',
-              'Content-Length': String(buf.length),
             });
-            res.end(buf);
-          } catch (proxyErr) {
-            res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(
-              JSON.stringify({
-                error: `Lỗi kết nối Radio Online: ${proxyErr && proxyErr.message ? proxyErr.message : String(proxyErr)}`,
-              })
-            );
+            res.end(errBody);
+            return;
+          }
+          try {
+            const ttsInput = {
+              text: text.slice(0, 8000),
+              voiceId: String(payload.voiceId || 'vi_vieneu_maianh'),
+              gender: payload.gender === 'Nam' ? 'Nam' : 'Nữ',
+              speed: typeof payload.speed === 'number' ? payload.speed : 1.0,
+              pitchSemitones: typeof payload.pitchSemitones === 'number' ? payload.pitchSemitones : 0,
+              isClonedVoice: Boolean(payload.isClonedVoice),
+              referenceId: typeof payload.referenceId === 'string' ? payload.referenceId : '',
+              referenceAudioBase64: typeof payload.referenceAudioBase64 === 'string' ? payload.referenceAudioBase64 : '',
+              referenceAudioMime: typeof payload.referenceAudioMime === 'string' ? payload.referenceAudioMime : 'audio/wav',
+              referenceText: typeof payload.referenceText === 'string' ? payload.referenceText : '',
+            };
+            const mgr = getGpuManager();
+            let result = null;
+            if (mgr.isReady() && (ttsInput.isClonedVoice || Boolean(payload.useLocalGpu))) {
+              result = await mgr.trySynthesizeViaLocalGpu(ttsInput);
+            }
+            if (!result) {
+              result = await synthesizeFreeNeuralVietnamese(ttsInput);
+            }
+            const body = JSON.stringify(result);
+            res.writeHead(200, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Content-Length': String(Buffer.byteLength(body)),
+              'Access-Control-Allow-Origin': '*',
+            });
+            res.end(body);
+          } catch (ttsErr) {
+            const isRefMiss = ttsErr && ttsErr.code === 'REF_CACHE_MISS';
+            const errBody = JSON.stringify({
+              code: isRefMiss ? 'REF_CACHE_MISS' : undefined,
+              error: ttsErr && ttsErr.message ? ttsErr.message : 'Không thể tạo giọng đọc Neural trực tuyến.',
+            });
+            res.writeHead(isRefMiss ? 409 : 502, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Access-Control-Allow-Origin': '*',
+            });
+            res.end(errBody);
+          }
+          return;
+        }
+
+        // Làm ấm trước mẫu giọng nhân bản trong RAM máy chủ & GPU tích hợp (tăng tốc 3x ngay trong bản .exe)
+        if (pathname === '/api/tts/prewarm' && req.method === 'POST') {
+          const chunks = [];
+          for await (const chunk of req) chunks.push(chunk);
+          let payload = {};
+          try {
+            payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          } catch {
+            payload = {};
+          }
+          try {
+            const prewarmInput = {
+              referenceAudioBase64: typeof payload.referenceAudioBase64 === 'string' ? payload.referenceAudioBase64 : '',
+              referenceAudioMime: typeof payload.referenceAudioMime === 'string' ? payload.referenceAudioMime : 'audio/wav',
+            };
+            const mgr = getGpuManager();
+            if (mgr.isReady()) {
+              mgr.tryPrewarmViaLocalGpu(prewarmInput).catch(() => {});
+            }
+            const status = await prewarmClonedVoiceReference(prewarmInput);
+            const body = JSON.stringify(status);
+            res.writeHead(200, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Access-Control-Allow-Origin': '*',
+            });
+            res.end(body);
+          } catch {
+            res.writeHead(200, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Access-Control-Allow-Origin': '*',
+            });
+            res.end(JSON.stringify({ warmed: false }));
           }
           return;
         }
@@ -147,7 +564,7 @@ function createEmbeddedStaticServer() {
           return;
         }
 
-        // Phục vụ toàn bộ tệp tĩnh tích hợp trong dist/ (bao gồm bộ giọng nói Offline .wasm & .onnx)
+        // Phục vụ toàn bộ tệp tĩnh tích hợp trong dist/ (bao gồm bộ giọng nói Offline .wasm, .data & .onnx)
         const safeRel = path.normalize(pathname).replace(/^([/\\])+/, '');
         let filePath = path.join(DIST_DIR, safeRel || 'index.html');
         if (!filePath.startsWith(DIST_DIR)) {
@@ -157,6 +574,16 @@ function createEmbeddedStaticServer() {
         }
 
         if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+          // Không trả về index.html cho tài nguyên tĩnh/mô hình/API bị thiếu (tránh làm hỏng ONNX loader)
+          if (
+            pathname.startsWith('/tts-engine/') ||
+            pathname.startsWith('/assets/') ||
+            pathname.startsWith('/api/')
+          ) {
+            res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('Not Found');
+            return;
+          }
           filePath = path.join(DIST_DIR, 'index.html');
         }
 
@@ -172,10 +599,16 @@ function createEmbeddedStaticServer() {
               ? 'public, max-age=31536000, immutable'
               : 'no-cache',
         });
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
         fs.createReadStream(filePath).pipe(res);
       } catch (err) {
-        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end(`Lỗi máy chủ nội bộ: ${err && err.message ? err.message : String(err)}`);
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end(`Lỗi máy chủ nội bộ: ${err && err.message ? err.message : String(err)}`);
+        }
       }
     });
 
@@ -252,13 +685,25 @@ if (!gotSingleLock) {
   });
 
   app.whenReady().then(() => {
+    warmupBingNeuralToken().catch(() => {});
+    // Nếu GPU tích hợp đã được cài trước đó, tự động bật ngầm ngay khi mở app
+    getGpuManager().autoStartIfInstalled();
     createMainWindow().catch((err) => {
       console.error('Không thể khởi chạy cửa sổ ứng dụng:', err);
       app.quit();
     });
   });
 
+  app.on('before-quit', () => {
+    if (gpuManager) {
+      gpuManager.stop();
+    }
+  });
+
   app.on('window-all-closed', () => {
+    if (gpuManager) {
+      gpuManager.stop();
+    }
     if (localServer) {
       try {
         localServer.close();

@@ -15,6 +15,7 @@ import {
   Sliders,
   Sparkles,
   Square,
+  Trash2,
   Upload,
   UserPlus,
   Volume2,
@@ -62,12 +63,20 @@ import {
   saveAccounts,
 } from './utils/authStore';
 import {
+  EmbeddedGpuEngineStatus,
   FORMANT_BAND_LABELS,
   OFFLINE_VOICE_SPECS,
   OfflineTtsProgress,
   analyzeVoiceSampleOffline,
   cancelActiveTtsSynthesis,
+  checkLocalGpuEngine,
+  encodeMonoWav,
+  extractCleanCloneReferenceWav,
+  getEmbeddedGpuStatus,
+  getLocalGpuConfig,
+  prewarmClonedVoiceOnServer,
   resolveOfflineVoiceId,
+  startEmbeddedGpu,
   stopStreamingPlayback,
   synthesizeOfflineNeuralTts,
   warmupInAppVoiceEngine,
@@ -176,8 +185,8 @@ export default function App() {
   const [ttsVoice, setTtsVoice] = useState<string>(TTS_VOICES[0].id);
   const [ttsSpeed, setTtsSpeed] = useState<number>(1.0);
   const [ttsPitch, setTtsPitch] = useState<number>(0);
-  const [ttsQualityMode, setTtsQualityMode] = useState<TtsQualityMode>('broadcast');
-  const [streamPlaybackEnabled, setStreamPlaybackEnabled] = useState<boolean>(true);
+  const [ttsQualityMode, setTtsQualityMode] = useState<TtsQualityMode>('fast');
+  const [streamPlaybackEnabled, setStreamPlaybackEnabled] = useState<boolean>(false);
   const [speakingSentenceInfo, setSpeakingSentenceInfo] = useState<{
     index: number;
     total: number;
@@ -223,6 +232,9 @@ export default function App() {
   const voiceFileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<BlobPart[]>([]);
+  const rawPcmChunksRef = useRef<Float32Array[]>([]);
+  const rawPcmSampleRateRef = useRef<number>(48000);
+  const micProcessorRef = useRef<ScriptProcessorNode | null>(null);
   const recordTimerRef = useRef<number | null>(null);
   const micMeterRafRef = useRef<number | null>(null);
   const micAudioCtxRef = useRef<AudioContext | null>(null);
@@ -231,12 +243,30 @@ export default function App() {
     try {
       const compact = clonedVoices.map((v) => ({
         ...v,
+        // Luôn giữ lại mẫu WAV nén chuẩn 24kHz tối đa 7.5s (~480KB base64) để nhân bản giọng thật AI xuyên suốt các phiên mở app
+        referenceAudioBase64:
+          v.referenceAudioBase64 && v.referenceAudioBase64.length < 950_000 ? v.referenceAudioBase64 : undefined,
         sampleAudioDataUrl:
-          v.sampleAudioDataUrl && v.sampleAudioDataUrl.length < 900_000 ? v.sampleAudioDataUrl : undefined,
+          v.sampleAudioDataUrl && v.sampleAudioDataUrl.length < 950_000
+            ? v.sampleAudioDataUrl
+            : v.referenceAudioBase64 && v.referenceAudioBase64.length < 950_000
+            ? `data:${v.referenceAudioMime || 'audio/wav'};base64,${v.referenceAudioBase64}`
+            : undefined,
       }));
       localStorage.setItem(STORAGE_KEY_CLONED_VOICES, JSON.stringify(compact));
     } catch {
-      // Bỏ qua nếu vượt dung lượng lưu trữ cục bộ
+      // Nếu đầy bộ nhớ, ưu tiên giữ mẫu giọng nhân bản thật (referenceAudioBase64) và bỏ bản nghe lại trùng lặp
+      try {
+        const minimal = clonedVoices.map((v) => ({
+          ...v,
+          sampleAudioDataUrl: undefined,
+          referenceAudioBase64:
+            v.referenceAudioBase64 && v.referenceAudioBase64.length < 920_000 ? v.referenceAudioBase64 : undefined,
+        }));
+        localStorage.setItem(STORAGE_KEY_CLONED_VOICES, JSON.stringify(minimal));
+      } catch {
+        // ignore
+      }
     }
   }, [clonedVoices]);
 
@@ -298,6 +328,7 @@ export default function App() {
   });
   const [reminderEnabled, setReminderEnabled] = useState(true);
   const [reminderSound, setReminderSound] = useState(true);
+  const [confirmClearTts, setConfirmClearTts] = useState(false);
   const [activeReminder, setActiveReminder] = useState<{
     item: BroadcastScheduleItem;
     isAdvance: boolean;
@@ -420,6 +451,48 @@ export default function App() {
     }
   }, [activeView, activeOfflineVoiceId]);
 
+  const [appGpuStatus, setAppGpuStatus] = useState<EmbeddedGpuEngineStatus | null>(null);
+  const [appGpuExternalReady, setAppGpuExternalReady] = useState<string>('');
+
+  // Làm ấm trước mẫu giọng thật vào RAM máy chủ & kiểm tra trạng thái GPU tích hợp ngay khi chọn giọng nhân bản
+  useEffect(() => {
+    if (selectedClonedVoice) {
+      prewarmClonedVoiceOnServer(selectedClonedVoice);
+      getEmbeddedGpuStatus()
+        .then((st) => {
+          if (st) setAppGpuStatus(st);
+        })
+        .catch(() => {});
+      checkLocalGpuEngine({ force: false })
+        .then((h) => {
+          setAppGpuExternalReady(h.reachable && h.ready ? h.gpuName : '');
+        })
+        .catch(() => {});
+    }
+  }, [selectedClonedVoice]);
+
+  useEffect(() => {
+    if (!appGpuStatus || (appGpuStatus.state !== 'installing' && appGpuStatus.state !== 'starting')) {
+      return;
+    }
+    const timer = window.setInterval(async () => {
+      const next = await getEmbeddedGpuStatus();
+      if (next) {
+        setAppGpuStatus(next);
+        if (next.ready) {
+          setAppGpuExternalReady(next.activeGpuName);
+        }
+      }
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [appGpuStatus?.state]);
+
+  const handleQuickEnableInAppGpu = async () => {
+    const cfg = getLocalGpuConfig();
+    const st = await startEmbeddedGpu(cfg.gpuMode, false);
+    if (st) setAppGpuStatus(st);
+  };
+
   const readBlobAsBase64 = (blob: Blob): Promise<{ base64: string; dataUrl: string }> =>
     new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -463,6 +536,14 @@ export default function App() {
       cancelAnimationFrame(micMeterRafRef.current);
       micMeterRafRef.current = null;
     }
+    if (micProcessorRef.current) {
+      try {
+        micProcessorRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      micProcessorRef.current = null;
+    }
     if (micAudioCtxRef.current) {
       micAudioCtxRef.current.close().catch(() => {});
       micAudioCtxRef.current = null;
@@ -470,11 +551,48 @@ export default function App() {
     setMicLevelPct(0);
   };
 
+  const transcribeCloneSampleBestEffort = async (
+    wavBase64: string,
+    fallbackText: string,
+    voiceName: string,
+    gender: 'Nam' | 'Nữ',
+    region: string
+  ): Promise<string> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 5500);
+    try {
+      const resp = await fetch('/api/gemini/analyze-voice', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioBase64: wavBase64,
+          mimeType: 'audio/wav',
+          voiceName,
+          gender,
+          region,
+          referenceText: fallbackText,
+        }),
+        signal: controller.signal,
+      });
+      if (resp.ok) {
+        const parsed = (await resp.json()) as { detectedTranscript?: string };
+        const cleanTranscript = (parsed.detectedTranscript || '').trim();
+        if (cleanTranscript.length >= 6) {
+          return cleanTranscript;
+        }
+      }
+    } catch {
+      // Môi trường offline / .exe không có key -> dùng nguyên câu đọc người dùng đã nhập
+    } finally {
+      window.clearTimeout(timer);
+    }
+    return fallbackText.trim();
+  };
+
   const handleToggleVoiceRecording = async () => {
     if (isRecordingVoice) {
       mediaRecorderRef.current?.stop();
       setIsRecordingVoice(false);
-      stopMicMeter();
       if (recordTimerRef.current) {
         window.clearInterval(recordTimerRef.current);
         recordTimerRef.current = null;
@@ -489,28 +607,52 @@ export default function App() {
     }
 
     try {
+      // Thu âm thô KHÔNG NÉN chuẩn phòng thu (tắt echoCancellation/autoGainControl/noiseSuppression để giữ 100% màu giọng thật!)
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 1,
         },
       });
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/mp4';
-      const recorder = new MediaRecorder(stream, { mimeType });
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+        ? 'audio/webm'
+        : 'audio/mp4';
+      const recorder = new MediaRecorder(stream, {
+        mimeType,
+        audioBitsPerSecond: 256000,
+      });
       recordedChunksRef.current = [];
+      rawPcmChunksRef.current = [];
 
-      // Đồng hồ đo mức âm thanh Micro trực tiếp (VU Meter)
+      // Ghi trực tiếp sóng âm PCM không nén (WAV gốc) + đồng hồ đo mức âm thanh Micro (VU Meter)
       try {
         const AudioCtx =
           window.AudioContext ||
           (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         const meterCtx = new AudioCtx();
         micAudioCtxRef.current = meterCtx;
+        rawPcmSampleRateRef.current = meterCtx.sampleRate;
         const src = meterCtx.createMediaStreamSource(stream);
         const analyser = meterCtx.createAnalyser();
         analyser.fftSize = 256;
         src.connect(analyser);
+
+        const processor = meterCtx.createScriptProcessor(4096, 1, 1);
+        const silentGain = meterCtx.createGain();
+        silentGain.gain.value = 0;
+        processor.onaudioprocess = (ev) => {
+          const input = ev.inputBuffer.getChannelData(0);
+          rawPcmChunksRef.current.push(new Float32Array(input));
+        };
+        src.connect(processor);
+        processor.connect(silentGain);
+        silentGain.connect(meterCtx.destination);
+        micProcessorRef.current = processor;
+
         const dataArr = new Uint8Array(analyser.frequencyBinCount);
         const tick = () => {
           analyser.getByteTimeDomainData(dataArr);
@@ -525,21 +667,60 @@ export default function App() {
         };
         tick();
       } catch {
-        // Bỏ qua nếu không khởi tạo được VU meter
+        // Fallback sang MediaRecorder nếu trình duyệt hạn chế Web Audio
       }
 
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) recordedChunksRef.current.push(ev.data);
       };
       recorder.onstop = async () => {
+        const capturedPcm = rawPcmChunksRef.current.slice();
+        const capturedSr = rawPcmSampleRateRef.current || 48000;
+        rawPcmChunksRef.current = [];
         stopMicMeter();
         stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(recordedChunksRef.current, { type: mimeType });
-        const { base64, dataUrl } = await readBlobAsBase64(blob);
+
+        let finalBlob: Blob;
+        let finalMime = mimeType;
+        let finalExt = 'webm';
+        if (capturedPcm.length > 0) {
+          let totalLen = 0;
+          let peakAbs = 0;
+          for (const ch of capturedPcm) {
+            totalLen += ch.length;
+            for (let i = 0; i < ch.length; i += 4) {
+              const av = Math.abs(ch[i]);
+              if (av > peakAbs) peakAbs = av;
+            }
+          }
+          // Chỉ chọn luồng PCM WAV trực tiếp nếu thực sự thu được tín hiệu tiếng nói (tránh lỗi trình duyệt trả mảng 0)
+          if (totalLen > capturedSr * 0.5 && peakAbs > 0.004) {
+            const merged = new Float32Array(totalLen);
+            let offset = 0;
+            for (const ch of capturedPcm) {
+              merged.set(ch, offset);
+              offset += ch.length;
+            }
+            finalBlob = encodeMonoWav(merged, capturedSr);
+            finalMime = 'audio/wav';
+            finalExt = 'wav';
+          } else {
+            finalBlob = new Blob(recordedChunksRef.current, { type: mimeType });
+          }
+        } else {
+          finalBlob = new Blob(recordedChunksRef.current, { type: mimeType });
+        }
+
+        const { base64, dataUrl } = await readBlobAsBase64(finalBlob);
         setEnrollAudioBase64(base64);
-        setEnrollMimeType(mimeType);
+        setEnrollMimeType(finalMime);
         setEnrollPreviewUrl(dataUrl);
-        setEnrollFileName(`Ghi_am_truc_tiep_${recordSeconds || 1}s.webm`);
+        setEnrollFileName(`Ghi_am_phong_thu_${recordSeconds || 1}s.${finalExt}`);
+        setEnrollRefText((prev) =>
+          prev.trim()
+            ? prev
+            : 'Kính chào quý thính giả, hôm nay trời nắng đẹp, tôi thu âm giọng nói thật của mình để phát bản tin hằng ngày cho đơn vị.'
+        );
       };
 
       mediaRecorderRef.current = recorder;
@@ -548,12 +729,11 @@ export default function App() {
       setRecordSeconds(0);
       recordTimerRef.current = window.setInterval(() => {
         setRecordSeconds((s) => {
-          if (s >= 45) {
+          if (s >= 25) {
             recorder.stop();
             setIsRecordingVoice(false);
-            stopMicMeter();
             if (recordTimerRef.current) window.clearInterval(recordTimerRef.current);
-            return 45;
+            return 25;
           }
           return s + 1;
         });
@@ -577,8 +757,19 @@ export default function App() {
     setEnrollError('');
     setIsAnalyzingVoice(true);
     try {
-      // Phân tích trực tiếp sinh trắc giọng mẫu 6 băng cộng hưởng ngay trong phần mềm
-      const analysis = await analyzeVoiceSampleOffline(enrollPreviewUrl, enrollGender, enrollRegion);
+      // 1. Trích xuất đoạn mẫu sạch 3.2–4.8 giây chuẩn phòng thu 24kHz WAV (chuẩn hóa RMS -16dBFS & khử ồn khoảng lặng)
+      const cleanRef = await extractCleanCloneReferenceWav(enrollPreviewUrl);
+      // 2. Đo cao độ & phổ cộng hưởng + tự động nhận dạng chính xác từng chữ trong đoạn WAV 4.5s để khớp Flow-Matching 100%
+      const [analysis, exactTranscript] = await Promise.all([
+        analyzeVoiceSampleOffline(cleanRef.dataUrl, enrollGender, enrollRegion),
+        transcribeCloneSampleBestEffort(
+          cleanRef.base64,
+          enrollRefText.trim(),
+          enrollName.trim(),
+          enrollGender,
+          enrollRegion
+        ),
+      ]);
 
       const newProfile: ClonedVoiceProfile = {
         id: `cv-${Date.now()}`,
@@ -587,14 +778,18 @@ export default function App() {
         region: enrollRegion,
         baseVoice: analysis.baseVoice,
         stylePrompt: analysis.stylePrompt,
-        acousticSummary: analysis.acousticSummary,
-        sampleText: enrollRefText.trim(),
-        sampleAudioDataUrl: enrollPreviewUrl,
-        sampleDurationSec: analysis.sampleDurationSec || recordSeconds || undefined,
+        acousticSummary: `Mẫu ${cleanRef.durationSec}s · ${cleanRef.qualityLabel} · F0 ${analysis.detectedPitchHz} Hz`,
+        sampleText: exactTranscript || enrollRefText.trim(),
+        sampleAudioDataUrl: cleanRef.dataUrl,
+        sampleDurationSec: cleanRef.durationSec || analysis.sampleDurationSec || recordSeconds || undefined,
+        referenceAudioBase64: cleanRef.base64,
+        referenceAudioMime: cleanRef.mimeType,
+        referenceDurationSec: cleanRef.durationSec,
         detectedPitchHz: analysis.detectedPitchHz,
         cloneSpeakerId: analysis.cloneSpeakerId,
-        clonePitchOffset: analysis.clonePitchOffset,
-        cloneSpeedScale: analysis.cloneSpeedScale,
+        // Giữ nguyên 0 st / 1.00x cho giọng nhân bản AI thật để không bao giờ làm biến dạng cao độ gốc của người dùng!
+        clonePitchOffset: 0,
+        cloneSpeedScale: 1.0,
         cloneWarmthDb: analysis.cloneWarmthDb,
         cloneBodyDb: analysis.cloneBodyDb,
         cloneClarityDb: analysis.cloneClarityDb,
@@ -614,6 +809,41 @@ export default function App() {
       setEnrollError(err instanceof Error ? err.message : String(err));
     } finally {
       setIsAnalyzingVoice(false);
+    }
+  };
+
+  const handleReplaceVoiceSample = async (voiceId: string, file: File) => {
+    try {
+      const { dataUrl } = await readBlobAsBase64(file);
+      const cleanRef = await extractCleanCloneReferenceWav(dataUrl);
+      const target = clonedVoices.find((v) => v.id === voiceId);
+      const exactTranscript = await transcribeCloneSampleBestEffort(
+        cleanRef.base64,
+        target?.sampleText || '',
+        target?.name || 'Giọng nhân bản',
+        target?.gender || 'Nam',
+        target?.region || VOICE_REGIONS[0]
+      );
+      setClonedVoices((prev) =>
+        prev.map((v) =>
+          v.id === voiceId
+            ? {
+                ...v,
+                sampleText: exactTranscript || v.sampleText,
+                sampleAudioDataUrl: cleanRef.dataUrl,
+                referenceAudioBase64: cleanRef.base64,
+                referenceAudioMime: cleanRef.mimeType,
+                referenceDurationSec: cleanRef.durationSec,
+                clonePitchOffset: 0,
+                cloneSpeedScale: 1.0,
+                acousticSummary: `Mẫu ${cleanRef.durationSec}s · ${cleanRef.qualityLabel}`,
+              }
+            : v
+        )
+      );
+      setTtsError('');
+    } catch (err) {
+      setTtsError(`Không đọc được file giọng mẫu: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -675,6 +905,17 @@ export default function App() {
     }
 
     const activeProfile = profileOverride !== undefined ? profileOverride : selectedClonedVoice;
+    // Tuyệt đối không giả vờ dùng giọng dựng sẵn khi người dùng đang chọn một hồ sơ giọng nhân bản nhưng chưa có tệp thu âm mẫu!
+    if (
+      activeProfile &&
+      !(activeProfile.referenceAudioBase64 && activeProfile.referenceAudioBase64.length > 256) &&
+      !(activeProfile.sampleAudioDataUrl && activeProfile.sampleAudioDataUrl.length > 256)
+    ) {
+      setTtsError(
+        `Hồ sơ "${activeProfile.name}" chưa có tệp thu âm giọng thật của bạn. Vui lòng bấm "Nạp mẫu giọng thật" trên thẻ giọng này hoặc ghi âm 6–7 giây giọng thật để AI nhân bản đúng giọng bạn.`
+      );
+      return;
+    }
     const effectiveVoiceId = resolveOfflineVoiceId(
       activeProfile ? activeProfile.baseVoice : ttsVoice
     );
@@ -693,6 +934,11 @@ export default function App() {
     setTtsProgress({ phase: 'engine', percent: 8, message: 'Đang chuẩn bị tạo giọng đọc trên luồng nền...' });
     try {
       const useStreaming = streamPlaybackEnabled && !profileOverride;
+      const baseTitle = `${ttsTitle.trim() || 'Giọng đọc phát thanh'}${
+        activeProfile ? ` (${activeProfile.name})` : ''
+      }`;
+      let didAutoStartStreaming = false;
+
       const result = await synthesizeOfflineNeuralTts({
         text: content,
         voiceId: effectiveVoiceId,
@@ -703,20 +949,44 @@ export default function App() {
         streamPlayback: useStreaming,
         onProgress: (p) => setTtsProgress(p),
         onSpeakingSentence: (info) => setSpeakingSentenceInfo(info),
+        onPartialAudio: (partial) => {
+          setLastFirstChunkMs((prev) => (prev === null ? partial.elapsedMs : prev));
+          const currentlyPlaying = Boolean(audioRef.current && !audioRef.current.paused);
+          // Nếu người dùng chưa bấm phát, nạp ngay đoạn đã xong để có thể bấm Nghe sau 3–4s mà không chờ hết bài!
+          if (!currentlyPlaying) {
+            setAudioUrl(partial.dataUrl);
+            setAudioTitle(`${baseTitle} — Đã sẵn sàng ${partial.completedChunks}/${partial.totalChunks} đoạn`);
+            setAudioTime(0);
+            if (streamPlaybackEnabled && !didAutoStartStreaming) {
+              didAutoStartStreaming = true;
+              setTimeout(() => {
+                if (audioRef.current) {
+                  audioRef.current.currentTime = 0;
+                  audioRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
+                }
+              }, 80);
+            }
+          }
+        },
       });
 
       setLastTtsElapsedMs(result.elapsedMs);
       setLastFirstChunkMs(result.firstChunkMs ?? null);
 
       const voiceDisplay = activeProfile
-        ? `${activeProfile.name} (Nhân bản)`
-        : `${effectiveSpec.name} (${effectiveSpec.gender})`;
+        ? `${activeProfile.name}${result.clonedReal ? ' (Nhân bản thật AI)' : ' (Giọng riêng)'}`
+        : result.engineLabel || `${effectiveSpec.name} (${effectiveSpec.gender})`;
 
-      const finalTitle = `${ttsTitle.trim() || 'Giọng đọc phát thanh'}${
-        activeProfile ? ` (${activeProfile.name})` : ''
-      }`;
+      const finalTitle = baseTitle;
+      const wasPlayingPartial = Boolean(audioRef.current && !audioRef.current.paused);
+      const resumeAtSec = wasPlayingPartial ? audioRef.current?.currentTime || 0 : 0;
+
       setAudioUrl(result.dataUrl);
       setAudioTitle(finalTitle);
+      if (!wasPlayingPartial) {
+        setAudioTime(0);
+        setIsPlaying(false);
+      }
 
       if (!textOverride) {
         const nowTime = new Date().toISOString().slice(11, 16);
@@ -740,14 +1010,32 @@ export default function App() {
         );
       }
 
-      // Nếu không bật phát nối tiếp tức thì (hoặc đọc thử giọng nhân bản), tự động phát bản WAV hoàn chỉnh
-      if (!useStreaming) {
+      // KHÔNG mặc định tự phát sau khi chuyển xong — chỉ tự phát khi người dùng chủ động bật "Tự động phát" hoặc đang nghe dở đoạn đầu
+      if (wasPlayingPartial) {
         setTimeout(() => {
+          stopStreamingPlayback();
+          if (audioRef.current) {
+            audioRef.current.currentTime = resumeAtSec;
+            audioRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
+          }
+        }, 90);
+      } else if (streamPlaybackEnabled) {
+        setTimeout(() => {
+          stopStreamingPlayback();
           if (audioRef.current) {
             audioRef.current.currentTime = 0;
             audioRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
           }
         }, 120);
+      } else {
+        setTimeout(() => {
+          stopStreamingPlayback();
+          if (audioRef.current) {
+            audioRef.current.pause();
+            audioRef.current.currentTime = 0;
+          }
+          setIsPlaying(false);
+        }, 60);
       }
     } catch (err) {
       setTtsError(err instanceof Error ? err.message : String(err));
@@ -1165,7 +1453,7 @@ export default function App() {
       if (typeof data.programTitle === 'string') setProgramTitle(data.programTitle);
       if (typeof data.ttsVoice === 'string') setTtsVoice(data.ttsVoice);
       if (data.ttsQualityMode === 'broadcast' || data.ttsQualityMode === 'fast') {
-        setTtsQualityMode(data.ttsQualityMode);
+        setTtsQualityMode('fast');
       }
       if (typeof data.ttsSpeed === 'number') setTtsSpeed(data.ttsSpeed);
       if (typeof data.ttsPitch === 'number') setTtsPitch(data.ttsPitch);
@@ -1194,7 +1482,7 @@ export default function App() {
     setTtsQualityMode('broadcast');
     setTtsSpeed(1.0);
     setTtsPitch(0);
-    setStreamPlaybackEnabled(true);
+    setStreamPlaybackEnabled(false);
     setVoiceVolume(100);
     setBgmVolume(22);
     setGapMs(700);
@@ -1378,7 +1666,7 @@ export default function App() {
                                     <span>Nhân bản giọng nói &amp; Kho giọng riêng ({clonedVoices.length} giọng đã tạo)</span>
                                   </h2>
                                   <p className="text-xs text-[#6B615A]">
-                                    Ghi âm trực tiếp hoặc tải tệp giọng mẫu để phân tích cao độ, nhịp đọc &amp; âm sắc và nhân bản giọng ngay trong phần mềm (miễn phí, chạy Offline).
+                                    Ghi âm trực tiếp hoặc tải lên file giọng thật 5–8 giây rõ nét (nơi yên tĩnh, ít tiếng quạt) — AI khóa nguyên bản cao độ, ngữ điệu và màu giọng thật của chính bạn (100% miễn phí).
                                   </p>
                                 </div>
                                 <div className="flex flex-wrap items-center gap-2">
@@ -1389,14 +1677,6 @@ export default function App() {
                                   >
                                     <UserPlus className="w-4 h-4 text-[#F8DC7C]" />
                                     <span>{voiceFormMode === 'clone' ? 'Đóng nhân bản giọng' : 'Nhân bản giọng nói của tôi'}</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setVoiceFormMode((m) => (m === 'quick' ? 'none' : 'quick'))}
-                                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#DDD6CA] text-[#1F1A17] bg-[#FAF8F4] text-xs font-semibold hover:border-[#A61B24] hover:text-[#A61B24] cursor-pointer transition-colors"
-                                  >
-                                    <Plus className="w-4 h-4" />
-                                    <span>{voiceFormMode === 'quick' ? 'Đóng thêm nhanh' : 'Thêm nhanh giọng nói'}</span>
                                   </button>
                                 </div>
                               </div>
@@ -1449,13 +1729,13 @@ export default function App() {
                                     </div>
                                   </div>
 
-                                  {/* Đoạn văn mẫu chuẩn phát thanh giúp ghi âm rõ âm sắc 6 băng */}
+                                  {/* Đoạn văn mẫu chuẩn phát thanh giúp AI bắt chuẩn 6 thanh điệu & màu giọng thật */}
                                   <div className="rounded-lg bg-white border border-[#E6DFD2] px-3.5 py-2.5 space-y-1">
                                     <div className="text-[11px] font-bold text-[#8E1117]">
-                                      Đoạn đọc mẫu gợi ý (đọc tự nhiên 8–15 giây để máy đo chính xác cao độ &amp; âm sắc):
+                                      Đoạn đọc mẫu chuẩn 6–7 giây (đọc rõ ràng, tự nhiên nơi yên tĩnh — AI ghi WAV không nén &amp; giữ trọn 7.4 giây giọng gốc để nhân bản sát nhất):
                                     </div>
                                     <p className="text-xs text-[#4A413B] italic leading-relaxed">
-                                      &ldquo;Kính chào quý thính giả và các đồng chí! Hôm nay toàn đơn vị tiếp tục thi đua huấn luyện giỏi, rèn luyện kỷ luật nghiêm, xây dựng cơ quan vững mạnh toàn diện.&rdquo;
+                                      &ldquo;Kính chào quý thính giả, hôm nay trời nắng đẹp, tôi thu âm giọng nói thật của mình để phát bản tin hằng ngày cho đơn vị.&rdquo;
                                     </p>
                                   </div>
 
@@ -1472,8 +1752,8 @@ export default function App() {
                                       <Mic className="w-3.5 h-3.5 text-[#F8DC7C]" />
                                       <span>
                                         {isRecordingVoice
-                                          ? `Đang ghi âm (${recordSeconds}s) — Bấm để dừng`
-                                          : 'Ghi âm mẫu bằng Micro (8 - 20 giây)'}
+                                          ? `Đang ghi WAV gốc (${recordSeconds}s) — Bấm để dừng`
+                                          : 'Ghi âm giọng thật WAV gốc (6 - 7 giây)'}
                                       </span>
                                     </button>
 
@@ -1524,13 +1804,13 @@ export default function App() {
 
                                   <div>
                                     <label className="block text-xs font-medium text-[#5C534D] mb-1">
-                                      Câu đọc mẫu (tùy chọn)
+                                      Nội dung bạn đã đọc (AI sẽ tự nhận dạng lại chính xác từng chữ khi lưu để nhân bản sát giọng thật nhất)
                                     </label>
                                     <input
                                       type="text"
                                       value={enrollRefText}
                                       onChange={(e) => setEnrollRefText(e.target.value)}
-                                      placeholder="Ví dụ: Kính chào quý thính giả! Mời quý vị đón nghe bản tin phát thanh hôm nay."
+                                      placeholder="Kính chào quý thính giả, hôm nay trời nắng đẹp, tôi thu âm giọng nói thật của mình để phát bản tin hằng ngày cho đơn vị."
                                       className="w-full px-3 py-2 text-sm border border-[#DDD6CA] rounded-lg bg-white"
                                     />
                                   </div>
@@ -1703,7 +1983,7 @@ export default function App() {
                                         )}
 
                                         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                                          <div className="flex items-center gap-1.5">
+                                          <div className="flex items-center gap-1.5 flex-wrap">
                                             <button
                                               type="button"
                                               onClick={() => setTtsVoice(`clone:${cv.id}`)}
@@ -1715,13 +1995,37 @@ export default function App() {
                                             >
                                               {isSelected ? 'Đang chọn' : 'Chọn giọng'}
                                             </button>
-                                            <button
-                                              type="button"
-                                              onClick={() => setTuningVoiceId(isTuning ? null : cv.id)}
-                                              className="px-2 py-1 rounded-lg border border-[#DDD6CA] bg-white text-[#5C534D] hover:text-[#A61B24] hover:border-[#A61B24] text-xs font-semibold cursor-pointer"
+                                            <label
+                                              className={`px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                                                cv.referenceAudioBase64 || cv.sampleAudioDataUrl
+                                                  ? 'border-[#CBE3D8] bg-[#EEF8F3] text-[#116B55] hover:bg-[#E0F2EA]'
+                                                  : 'border-[#D49A2A] bg-[#FEF8E8] text-[#8E5B08] hover:bg-[#FCEFC7]'
+                                              }`}
+                                              title="Tải tệp ghi âm mới (3–8 giây rõ nét) để AI nhân bản sát giọng bạn nhất"
                                             >
-                                              {isTuning ? 'Đóng chỉnh' : 'Tinh chỉnh'}
-                                            </button>
+                                              {cv.referenceAudioBase64 || cv.sampleAudioDataUrl
+                                                ? 'Đổi mẫu giọng'
+                                                : 'Nạp mẫu giọng thật'}
+                                              <input
+                                                type="file"
+                                                accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm"
+                                                className="hidden"
+                                                onChange={(ev) => {
+                                                  const f = ev.target.files?.[0];
+                                                  if (f) handleReplaceVoiceSample(cv.id, f);
+                                                  ev.target.value = '';
+                                                }}
+                                              />
+                                            </label>
+                                            {!(cv.referenceAudioBase64 || cv.sampleAudioDataUrl) && (
+                                              <button
+                                                type="button"
+                                                onClick={() => setTuningVoiceId(isTuning ? null : cv.id)}
+                                                className="px-2 py-1 rounded-lg border border-[#DDD6CA] bg-white text-[#5C534D] hover:text-[#A61B24] hover:border-[#A61B24] text-xs font-semibold cursor-pointer"
+                                              >
+                                                {isTuning ? 'Đóng chỉnh' : 'Tinh chỉnh'}
+                                              </button>
+                                            )}
                                           </div>
 
                                           <div className="flex items-center gap-2">
@@ -1731,7 +2035,7 @@ export default function App() {
                                               onClick={() =>
                                                 handleGenerateTts(
                                                   cv.sampleText ||
-                                                    'Kính chào quý thính giả! Đây là giọng đọc phát thanh đã được nhân bản trong phần mềm.',
+                                                    'Kính chào quý thính giả! Đây là giọng đọc được nhân bản trực tiếp từ mẫu giọng thật của tôi.',
                                                   cv
                                                 )
                                               }
@@ -1739,11 +2043,14 @@ export default function App() {
                                             >
                                               Nghe thử
                                             </button>
-                                            {cv.sampleAudioDataUrl && (
+                                            {(cv.sampleAudioDataUrl || cv.referenceAudioBase64) && (
                                               <button
                                                 type="button"
                                                 onClick={() => {
-                                                  setAudioUrl(cv.sampleAudioDataUrl!);
+                                                  const srcUrl =
+                                                    cv.sampleAudioDataUrl ||
+                                                    `data:${cv.referenceAudioMime || 'audio/wav'};base64,${cv.referenceAudioBase64}`;
+                                                  setAudioUrl(srcUrl);
                                                   setAudioTitle(`Mẫu gốc: ${cv.name}`);
                                                   setTimeout(() => {
                                                     audioRef.current?.play().then(() => setIsPlaying(true)).catch(() => {});
@@ -1779,6 +2086,27 @@ export default function App() {
                                                 onChange={(e) =>
                                                   handleUpdateClonedVoice(cv.id, {
                                                     clonePitchOffset: Number(e.target.value) / 10,
+                                                  })
+                                                }
+                                                className="w-full accent-[#A61B24]"
+                                              />
+                                            </label>
+                                            <label className="block">
+                                              <div className="flex justify-between text-[#574E47]">
+                                                <span>Tốc độ đọc riêng</span>
+                                                <span className="font-mono font-bold text-[#A61B24]">
+                                                  {(cv.cloneSpeedScale ?? 1).toFixed(2)}x
+                                                </span>
+                                              </div>
+                                              <input
+                                                type="range"
+                                                min={85}
+                                                max={120}
+                                                step={2}
+                                                value={Math.round((cv.cloneSpeedScale ?? 1) * 100)}
+                                                onChange={(e) =>
+                                                  handleUpdateClonedVoice(cv.id, {
+                                                    cloneSpeedScale: Number(e.target.value) / 100,
                                                   })
                                                 }
                                                 className="w-full accent-[#A61B24]"
@@ -1928,8 +2256,15 @@ export default function App() {
                                         ))}
                                       </optgroup>
                                     )}
-                                    <optgroup label="Giọng phát thanh tiếng Việt tích hợp sẵn">
-                                      {TTS_VOICES.map((v) => (
+                                    <optgroup label="Giọng Nữ miễn phí (5 giọng · Bắc / Trung / Nam)">
+                                      {TTS_VOICES.filter((v) => v.gender === 'Nữ').map((v) => (
+                                        <option key={v.id} value={v.id}>
+                                          {v.label}
+                                        </option>
+                                      ))}
+                                    </optgroup>
+                                    <optgroup label="Giọng Nam miễn phí (5 giọng · Bắc / Trung / Nam)">
+                                      {TTS_VOICES.filter((v) => v.gender === 'Nam').map((v) => (
                                         <option key={v.id} value={v.id}>
                                           {v.label}
                                         </option>
@@ -1937,46 +2272,66 @@ export default function App() {
                                     </optgroup>
                                   </select>
                                   <p className="mt-1.5 text-[11px] text-[#786D66]">
-                                    Tích hợp trực tiếp trong phần mềm · Miễn phí 100% · Chạy Offline không cần mạng.
+                                    10 giọng tiếng Việt miễn phí (5 Nữ · 5 Nam · Bắc / Trung / Nam) + Nhân bản giọng thật · Xuất MP3.
                                   </p>
                                 </div>
 
                                 {selectedClonedVoice && (
-                                  <div className="p-3 rounded-xl bg-[#FDF8EE] border border-[#EADBB8] text-xs space-y-1">
+                                  <div className="p-3 rounded-xl bg-[#FDF8EE] border border-[#EADBB8] text-xs space-y-1.5">
                                     <div className="font-semibold text-[#8C151D]">
                                       Đang dùng giọng nhân bản: {selectedClonedVoice.name}
                                     </div>
-                                    <div className="text-[#5C534D]">{selectedClonedVoice.acousticSummary}</div>
+                                    <div className="text-[#5C534D]">
+                                      {selectedClonedVoice.referenceAudioBase64 || selectedClonedVoice.sampleAudioDataUrl
+                                        ? `${selectedClonedVoice.acousticSummary} — Đã có mẫu giọng gốc để AI nhân bản thật 100%.`
+                                        : 'Hồ sơ cũ chưa có file giọng gốc — hãy bấm "Nạp mẫu giọng thật" ở thẻ giọng phía trên để AI nhân bản đúng giọng của bạn.'}
+                                    </div>
+                                    <div className="pt-1 border-t border-[#EADBB8]/70 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#5C534D]">
+                                      {appGpuStatus?.ready || appGpuExternalReady ? (
+                                        <span className="font-semibold text-[#059669]">
+                                          Đang tăng tốc trực tiếp bằng GPU: {appGpuStatus?.activeGpuName || appGpuExternalReady}
+                                        </span>
+                                      ) : appGpuStatus?.state === 'installing' || appGpuStatus?.state === 'starting' ? (
+                                        <span className="font-semibold text-[#B45309]">
+                                          {appGpuStatus.phaseMessage} ({appGpuStatus.progressPercent}%)
+                                        </span>
+                                      ) : appGpuStatus?.canManageLocally ? (
+                                        <>
+                                          <span>Tăng tốc nhân bản siêu tốc (~0.5–2s/câu) bằng GPU tích hợp / card rời:</span>
+                                          <button
+                                            type="button"
+                                            onClick={handleQuickEnableInAppGpu}
+                                            className="px-2.5 py-1 rounded-lg bg-[#059669] hover:bg-[#047857] text-white font-bold cursor-pointer"
+                                          >
+                                            Bật GPU trong App
+                                          </button>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <span>GPU tích hợp sẵn hoạt động tự động trong bản phần mềm máy tính (.exe) hoặc qua cầu nối:</span>
+                                          <button
+                                            type="button"
+                                            onClick={() => setActiveView('settings')}
+                                            className="font-bold text-[#059669] hover:text-[#047857] underline cursor-pointer"
+                                          >
+                                            Mở cài đặt GPU
+                                          </button>
+                                        </>
+                                      )}
+                                    </div>
                                   </div>
                                 )}
 
-                                {/* Chọn chế độ tốc độ / chất lượng & Phát nối tiếp tức thì */}
+                                {/* Chế độ Siêu nhanh duy nhất & Tự chuyển Offline khi chậm / mất mạng */}
                                 <div className="p-3.5 rounded-xl bg-[#FAF8F3] border border-[#E6DFD2] space-y-3">
-                                  <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#EFEAE0]">
-                                    <button
-                                      type="button"
-                                      onClick={() => setTtsQualityMode('broadcast')}
-                                      className={`inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-md text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
-                                        ttsQualityMode === 'broadcast'
-                                          ? 'bg-white text-[#8E1117] shadow-sm'
-                                          : 'text-[#665C54] hover:text-[#1F1A17]'
-                                      }`}
-                                    >
-                                      <Sparkles className="w-3.5 h-3.5" />
-                                      <span>Chuẩn phát thanh</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setTtsQualityMode('fast')}
-                                      className={`inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-md text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
-                                        ttsQualityMode === 'fast'
-                                          ? 'bg-white text-[#116B55] shadow-sm'
-                                          : 'text-[#665C54] hover:text-[#1F1A17]'
-                                      }`}
-                                    >
+                                  <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white border border-[#DCE8E4]">
+                                    <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[#116B55]">
                                       <Zap className="w-3.5 h-3.5" />
-                                      <span>Siêu nhanh (2.5x)</span>
-                                    </button>
+                                      <span>Chế độ Siêu nhanh</span>
+                                    </div>
+                                    <span className="text-[11px] font-medium text-[#5C534D]">
+                                      Tự chuyển Offline nếu mạng chậm / mất kết nối
+                                    </span>
                                   </div>
 
                                   <label className="flex items-start gap-2.5 text-xs text-[#4A413B] cursor-pointer select-none">
@@ -1987,7 +2342,7 @@ export default function App() {
                                       className="mt-0.5 rounded border-[#CFC5B4] accent-[#116B55]"
                                     />
                                     <span>
-                                      <strong className="text-[#1F1A17]">Phát nối tiếp tức thì:</strong> đọc ngay câu đầu dưới 1 giây trong lúc luồng nền tiếp tục dựng phần còn lại.
+                                      <strong className="text-[#1F1A17]">Tự động phát sau khi chuyển xong:</strong> mặc định tắt để bạn chủ động bấm <strong>Nghe thử</strong> khi cần.
                                     </span>
                                   </label>
                                 </div>
@@ -2095,7 +2450,7 @@ export default function App() {
                                         ? 'Đang tạo giọng nói mượt...'
                                         : selectedClonedVoice
                                         ? `Tạo giọng nhân bản "${selectedClonedVoice.name}"`
-                                        : 'Chuyển văn bản thành giọng nói (WAV)'}
+                                        : 'Chuyển văn bản thành giọng nói (MP3)'}
                                     </span>
                                   </motion.button>
                                   {isGeneratingTts && (
@@ -2122,10 +2477,7 @@ export default function App() {
                                         <div className="font-semibold text-[#FCE59A] truncate">{audioTitle}</div>
                                         {lastTtsElapsedMs !== null && (
                                           <div className="text-[10px] text-[#CBBFAD] tabular-nums">
-                                            {lastFirstChunkMs !== null
-                                              ? `Phát câu đầu sau ${(lastFirstChunkMs / 1000).toFixed(1)}s · `
-                                              : ''}
-                                            Tổng {(lastTtsElapsedMs / 1000).toFixed(1)}s · Hậu kỳ phát thanh Offline
+                                            Hoàn thành trong {(lastTtsElapsedMs / 1000).toFixed(1)}s · {isPlaying ? 'Đang phát' : 'Đã sẵn sàng — bấm Nghe thử để phát'}
                                           </div>
                                         )}
                                       </div>
@@ -2140,6 +2492,7 @@ export default function App() {
                                       step={0.1}
                                       value={audioTime}
                                       onChange={(e) => {
+                                        stopStreamingPlayback();
                                         const t = Number(e.target.value);
                                         setAudioTime(t);
                                         if (audioRef.current) audioRef.current.currentTime = t;
@@ -2150,17 +2503,25 @@ export default function App() {
                                       <button
                                         type="button"
                                         onClick={() => {
-                                          audioRef.current?.play().then(() => setIsPlaying(true)).catch(() => {});
+                                          stopStreamingPlayback();
+                                          const el = audioRef.current;
+                                          if (!el) return;
+                                          if (el.ended || (el.duration > 0 && el.currentTime >= el.duration - 0.05)) {
+                                            el.currentTime = 0;
+                                            setAudioTime(0);
+                                          }
+                                          el.play().then(() => setIsPlaying(true)).catch(() => {});
                                         }}
                                         className="inline-flex items-center justify-center gap-1.5 py-2 rounded-lg bg-[#F5D67B] hover:bg-[#FCE59A] text-[#3B0C0F] text-xs font-bold cursor-pointer"
                                       >
                                         <Play className="w-3.5 h-3.5" />
-                                        <span>Nghe</span>
+                                        <span>{!isPlaying && audioTime > 0.2 && audioTime < audioDuration - 0.2 ? 'Phát tiếp' : 'Nghe thử'}</span>
                                       </button>
                                       <button
                                         type="button"
                                         disabled={!isPlaying}
                                         onClick={() => {
+                                          stopStreamingPlayback();
                                           audioRef.current?.pause();
                                           setIsPlaying(false);
                                         }}
@@ -2172,6 +2533,7 @@ export default function App() {
                                       <button
                                         type="button"
                                         onClick={() => {
+                                          stopStreamingPlayback();
                                           if (audioRef.current) {
                                             audioRef.current.pause();
                                             audioRef.current.currentTime = 0;
@@ -2179,20 +2541,20 @@ export default function App() {
                                           setAudioTime(0);
                                           setIsPlaying(false);
                                         }}
-                                        className="inline-flex items-center justify-center gap-1.5 py-2 rounded-lg bg-white/12 hover:bg-white/20 text-white text-xs font-semibold cursor-pointer"
+                                        className="inline-flex items-center justify-center gap-1.5 py-2 rounded-lg bg-[#A61B24]/80 hover:bg-[#A61B24] text-white text-xs font-semibold cursor-pointer"
                                       >
                                         <Square className="w-3.5 h-3.5" />
                                         <span>Dừng</span>
                                       </button>
                                     </div>
-                                    <div className="grid grid-cols-3 gap-2 pt-1 border-t border-white/10">
+                                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 border-t border-white/10">
                                       <a
                                         href={audioUrl}
-                                        download={`${(ttsTitle || 'giong_doc').replace(/\s+/g, '_')}.wav`}
+                                        download={`${(ttsTitle || 'giong_doc').replace(/\s+/g, '_')}.mp3`}
                                         className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-[#FCE59A] text-xs font-semibold"
                                       >
                                         <Download className="w-3.5 h-3.5" />
-                                        <span>Tải WAV</span>
+                                        <span>Tải MP3</span>
                                       </a>
                                       <button
                                         type="button"
@@ -2210,26 +2572,67 @@ export default function App() {
                                         <Radio className="w-3.5 h-3.5" />
                                         <span>Phát tin</span>
                                       </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          if (audioRef.current) {
+                                            audioRef.current.pause();
+                                            audioRef.current.currentTime = 0;
+                                          }
+                                          setIsPlaying(false);
+                                          setAudioTime(0);
+                                          setAudioDuration(0);
+                                          setAudioUrl(null);
+                                          setAudioTitle('');
+                                        }}
+                                        className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-[#A61B24] text-[#FCA5A5] hover:text-white text-xs font-semibold cursor-pointer transition-colors"
+                                        title="Xóa bản đang nghe thử"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                        <span>Xóa bản này</span>
+                                      </button>
                                     </div>
                                   </div>
                                 )}
 
                                 {ttsLibrary.length > 0 && (
                                   <div className="rounded-xl border border-[#EAE4D9] bg-[#F8F6F1] p-3.5 space-y-2">
-                                    <div className="flex items-center justify-between text-xs">
+                                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                                       <span className="font-bold text-[#1F1A17]">
                                         Giọng đã tạo ({ttsLibrary.length}) · Sẵn sàng trong Phòng thu
                                       </span>
-                                      <button
-                                        type="button"
-                                        onClick={() => setActiveView('studio')}
-                                        className="text-xs font-semibold text-[#116B55] hover:underline cursor-pointer"
-                                      >
-                                        Mở Phòng thu
-                                      </button>
+                                      <div className="flex items-center gap-2">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            if (!confirmClearTts) {
+                                              setConfirmClearTts(true);
+                                              window.setTimeout(() => setConfirmClearTts(false), 4000);
+                                              return;
+                                            }
+                                            setTtsLibrary([]);
+                                            setConfirmClearTts(false);
+                                          }}
+                                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold cursor-pointer transition-colors ${
+                                            confirmClearTts
+                                              ? 'bg-[#A61B24] text-white'
+                                              : 'text-[#A61B24] hover:bg-[#FCE8E9]'
+                                          }`}
+                                        >
+                                          <Trash2 className="w-3 h-3" />
+                                          <span>{confirmClearTts ? 'Bấm lần nữa để xóa hết' : 'Xóa tất cả'}</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setActiveView('studio')}
+                                          className="text-xs font-semibold text-[#116B55] hover:underline cursor-pointer"
+                                        >
+                                          Mở Phòng thu
+                                        </button>
+                                      </div>
                                     </div>
-                                    <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
-                                      {ttsLibrary.slice(0, 5).map((clip) => (
+                                    <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                                      {ttsLibrary.map((clip) => (
                                         <div
                                           key={clip.id}
                                           className="flex items-center justify-between gap-2 bg-white border border-[#E6E1D8] rounded-lg px-3 py-2 text-xs"
@@ -2240,19 +2643,42 @@ export default function App() {
                                               {clip.voiceLabel} · {formatSec(clip.durationSec)} · {clip.createdAt}
                                             </div>
                                           </div>
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              setAudioUrl(clip.audioUrl);
-                                              setAudioTitle(clip.title);
-                                              setTimeout(() => {
-                                                audioRef.current?.play().then(() => setIsPlaying(true)).catch(() => {});
-                                              }, 80);
-                                            }}
-                                            className="px-2.5 py-1 rounded-lg bg-[#FDF4F4] border border-[#E9C6C8] text-[#A61B24] hover:bg-[#A61B24] hover:text-white text-xs font-semibold cursor-pointer shrink-0 transition-colors"
-                                          >
-                                            Nghe
-                                          </button>
+                                          <div className="flex items-center gap-1.5 shrink-0">
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                stopStreamingPlayback();
+                                                setAudioUrl(clip.audioUrl);
+                                                setAudioTitle(clip.title);
+                                                setAudioTime(0);
+                                                setTimeout(() => {
+                                                  if (audioRef.current) {
+                                                    audioRef.current.currentTime = 0;
+                                                    audioRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
+                                                  }
+                                                }, 80);
+                                              }}
+                                              className="px-2.5 py-1 rounded-lg bg-[#FDF4F4] border border-[#E9C6C8] text-[#A61B24] hover:bg-[#A61B24] hover:text-white text-xs font-semibold cursor-pointer transition-colors"
+                                            >
+                                              Nghe
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setTtsLibrary((prev) => prev.filter((c) => c.id !== clip.id));
+                                                if (audioUrl === clip.audioUrl) {
+                                                  audioRef.current?.pause();
+                                                  setIsPlaying(false);
+                                                  setAudioUrl(null);
+                                                  setAudioTitle('');
+                                                }
+                                              }}
+                                              className="p-1.5 rounded-lg border border-[#EAE4D9] text-[#786D66] hover:text-[#A61B24] hover:border-[#E9C6C8] hover:bg-[#FDF4F4] cursor-pointer transition-colors"
+                                              title="Xóa file giọng đọc này"
+                                            >
+                                              <Trash2 className="w-3.5 h-3.5" />
+                                            </button>
+                                          </div>
                                         </div>
                                       ))}
                                     </div>
@@ -2286,6 +2712,37 @@ export default function App() {
                             onGapMsChange={setGapMs}
                             bulletins={bulletins}
                             ttsLibrary={ttsLibrary}
+                            onRemoveTtsClip={(id) => {
+                              const target = ttsLibrary.find((c) => c.id === id);
+                              setTtsLibrary((prev) => prev.filter((c) => c.id !== id));
+                              if (target && audioUrl === target.audioUrl) {
+                                audioRef.current?.pause();
+                                setIsPlaying(false);
+                                setAudioUrl(null);
+                                setAudioTitle('');
+                              }
+                            }}
+                            onClearTtsLibrary={() => {
+                              setTtsLibrary([]);
+                            }}
+                            producedAudioFiles={broadcastQueue}
+                            onRemoveProducedAudio={(id) => {
+                              const target = broadcastQueue.find((x) => x.id === id);
+                              setBroadcastQueue((prev) => prev.filter((x) => x.id !== id));
+                              if (target && studioOutputUrl === target.audioUrl) {
+                                setStudioOutputUrl(null);
+                                setStudioOutputDur(0);
+                              }
+                            }}
+                            onClearProducedAudio={() => {
+                              setBroadcastQueue([]);
+                              setStudioOutputUrl(null);
+                              setStudioOutputDur(0);
+                            }}
+                            onClearStudioOutput={() => {
+                              setStudioOutputUrl(null);
+                              setStudioOutputDur(0);
+                            }}
                             musicCollection={musicCollection}
                             onAddMusicItem={(item) => setMusicCollection((prev) => [item, ...prev])}
                             onRemoveMusicItem={(id) =>
@@ -2328,6 +2785,11 @@ export default function App() {
                             onRemoveQueueItem={(id) =>
                               setBroadcastQueue((prev) => prev.filter((x) => x.id !== id))
                             }
+                            onClearQueue={() => {
+                              setBroadcastQueue([]);
+                              setStudioOutputUrl(null);
+                              setStudioOutputDur(0);
+                            }}
                             stations={radioStations}
                             onAddStation={(station) => setRadioStations((prev) => [...prev, station])}
                             onRemoveStation={(id) =>

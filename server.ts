@@ -1,10 +1,69 @@
 import express from "express";
 import fs from "fs";
+import http from "http";
+import https from "https";
+import { createRequire } from "module";
 import path from "path";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 import JSZip from "jszip";
 import { GoogleGenAI, Type } from "@google/genai";
+
+const requireCjs = createRequire(import.meta.url);
+const { synthesizeFreeNeuralVietnamese, prewarmClonedVoiceReference, warmupBingNeuralToken } = requireCjs("./electron/neural-tts.cjs") as {
+  synthesizeFreeNeuralVietnamese: (opts: {
+    text: string;
+    voiceId?: string;
+    gender?: "Nam" | "Nữ";
+    speed?: number;
+    pitchSemitones?: number;
+    isClonedVoice?: boolean;
+    referenceId?: string;
+    referenceAudioBase64?: string;
+    referenceAudioMime?: string;
+    referenceText?: string;
+  }) => Promise<{
+    audioBase64: string;
+    mimeType: string;
+    engine: string;
+    engineLabel?: string;
+    sampleRate: number;
+    clonedReal?: boolean;
+    speedApplied?: boolean;
+    refId?: string;
+  }>;
+  prewarmClonedVoiceReference: (opts: {
+    referenceAudioBase64?: string;
+    referenceAudioMime?: string;
+  }) => Promise<{ warmed: boolean; cached?: boolean; deduped?: boolean; refId?: string }>;
+  warmupBingNeuralToken: () => Promise<{ warmed: boolean }>;
+};
+
+const { createEmbeddedGpuManager } = requireCjs("./electron/gpu-manager.cjs") as {
+  createEmbeddedGpuManager: (opts?: {
+    isElectron?: boolean;
+    scriptPath?: string;
+    workDir?: string;
+    port?: number;
+  }) => {
+    getStatus: () => Promise<Record<string, unknown>>;
+    setupAndStart: (opts?: { gpuMode?: string; forceRestart?: boolean }) => Promise<Record<string, unknown>>;
+    autoStartIfInstalled: () => void;
+    stop: () => void;
+    isReady: () => boolean;
+    trySynthesizeViaLocalGpu: (payload: Record<string, unknown>) => Promise<{
+      audioBase64: string;
+      mimeType: string;
+      engine: string;
+      engineLabel?: string;
+      sampleRate: number;
+      clonedReal?: boolean;
+      speedApplied?: boolean;
+      refId?: string;
+    } | null>;
+    tryPrewarmViaLocalGpu: (payload: Record<string, unknown>) => Promise<unknown>;
+  };
+};
 
 dotenv.config();
 if (!process.env.OPENAI_API_KEY?.trim().startsWith("sk-")) {
@@ -19,6 +78,23 @@ if (!process.env.OPENAI_API_KEY?.trim().startsWith("sk-")) {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const embeddedGpuManager = createEmbeddedGpuManager({
+  isElectron: false,
+  scriptPath: path.resolve(__dirname, "local-gpu-engine", "gpu_voice_server.py"),
+  workDir: path.resolve(__dirname, "local-gpu-engine"),
+  port: 8787,
+});
+embeddedGpuManager.autoStartIfInstalled();
+process.once("exit", () => embeddedGpuManager.stop());
+process.once("SIGINT", () => {
+  embeddedGpuManager.stop();
+  process.exit(0);
+});
+process.once("SIGTERM", () => {
+  embeddedGpuManager.stop();
+  process.exit(0);
+});
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -282,7 +358,7 @@ async function startServer() {
         `4. detectedTranscript: chép lại chính xác nội dung người nói đã đọc trong đoạn mẫu.`;
 
       const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
+        model: "gemini-3.5-flash-lite",
         contents: { parts: [audioPart, { text: promptText }] },
         config: {
           systemInstruction:
@@ -312,7 +388,346 @@ async function startServer() {
     }
   });
 
-  // 3b. API Chuyển văn bản thành giọng nói (Gemini TTS & Giọng nhân bản, kèm tốc độ & cao độ)
+  // 3b. Bộ cấu hình 6 giọng đọc phát thanh tiếng Việt chuẩn phòng thu 24kHz (đã lọc bỏ giọng không chuẩn tiếng Việt)
+  const STRICT_VI_ACCENT =
+    "Bắt buộc đọc 100% tiếng Việt chuẩn của người Việt Nam bản địa, phát âm tròn vành rõ chữ đủ 6 thanh điệu tiếng Việt (ngang, huyền, sắc, hỏi, ngã, nặng), tuyệt đối không đọc lơ lớ giọng nước ngoài.";
+
+  const STUDIO_VOICE_PROFILES: Record<
+    string,
+    { geminiVoice: string; gender: "Nam" | "Nữ"; style: string }
+  > = {
+    vi_vais_female: {
+      geminiVoice: "Kore",
+      gender: "Nữ",
+      style: `${STRICT_VI_ACCENT} Giọng phát thanh viên nữ Việt Nam chuẩn Đài Tiếng nói Việt Nam, mượt mà, trang trọng, truyền cảm.`,
+    },
+    vi_25h_female: {
+      geminiVoice: "Aoede",
+      gender: "Nữ",
+      style: `${STRICT_VI_ACCENT} Giọng phát thanh viên nữ Việt Nam trầm ấm, dịu dàng, truyền cảm, sâu lắng cho chuyên mục văn hóa.`,
+    },
+    vi_vivos_female_fast: {
+      geminiVoice: "Zephyr",
+      gender: "Nữ",
+      style: `${STRICT_VI_ACCENT} Giọng phát thanh viên nữ Việt Nam sáng rõ, sắc nét, nhịp đọc gọn gàng chuyên nghiệp cho bản tin điểm tin nhanh.`,
+    },
+    vi_vivos_male_clear: {
+      geminiVoice: "Fenrir",
+      gender: "Nam",
+      style: `${STRICT_VI_ACCENT} Giọng phát thanh viên nam Việt Nam chuẩn Đài Truyền hình Việt Nam, rõ ràng, dứt khoát, bản lĩnh cho bản tin thời sự.`,
+    },
+    vi_vivos_male_deep: {
+      geminiVoice: "Charon",
+      gender: "Nam",
+      style: `${STRICT_VI_ACCENT} Giọng phát thanh viên nam Việt Nam trầm ấm, dày dặn, nghiêm trang, đĩnh đạc cho tin chính luận.`,
+    },
+    vi_vivos_male_command: {
+      geminiVoice: "Orus",
+      gender: "Nam",
+      style: `${STRICT_VI_ACCENT} Giọng phát thanh viên nam Việt Nam vang dội, uy nghiêm, hùng hồn, trang trọng cho thông báo và tuyên truyền.`,
+    },
+  };
+
+  function splitBroadcastTextForGemini(raw: string, maxChars = 2400): string[] {
+    const clean = raw.replace(/\r\n/g, "\n").trim();
+    if (!clean) return [];
+    if (clean.length <= maxChars) return [clean];
+    const paragraphs = clean.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+    const out: string[] = [];
+    let buf = "";
+    for (const para of paragraphs) {
+      if (buf && buf.length + 2 + para.length <= maxChars) {
+        buf += "\n\n" + para;
+      } else if (!buf && para.length <= maxChars) {
+        buf = para;
+      } else {
+        if (buf) {
+          out.push(buf);
+          buf = "";
+        }
+        if (para.length <= maxChars) {
+          buf = para;
+        } else {
+          const sentences = para.split(/(?<=[.!?…])\s+/);
+          for (const s of sentences) {
+            if (!buf) buf = s;
+            else if (buf.length + 1 + s.length <= maxChars) buf += " " + s;
+            else {
+              out.push(buf);
+              buf = s;
+            }
+          }
+        }
+      }
+    }
+    if (buf) out.push(buf);
+    return out;
+  }
+
+  function concatWavBuffers(wavs: Buffer[]): Buffer {
+    if (wavs.length === 1) return wavs[0];
+    const header = Buffer.from(wavs[0].subarray(0, 44));
+    const pcmParts: Buffer[] = [];
+    let totalDataLen = 0;
+    for (const w of wavs) {
+      const dataIdx = w.indexOf(Buffer.from("data"));
+      const pcmStart = dataIdx >= 0 ? dataIdx + 8 : 44;
+      const pcm = w.subarray(pcmStart);
+      pcmParts.push(pcm);
+      totalDataLen += pcm.length;
+    }
+    header.writeUInt32LE(36 + totalDataLen, 4);
+    header.writeUInt32LE(totalDataLen, 40);
+    return Buffer.concat([header, ...pcmParts]);
+  }
+
+  async function synthesizeGeminiStudioWav(params: {
+    text: string;
+    voiceName: string;
+    style: string;
+    preferFlagship?: boolean;
+  }): Promise<Buffer> {
+    if (!process.env.GEMINI_API_KEY?.trim()) {
+      throw new Error("Thiếu cấu hình máy chủ giọng đọc Gemini.");
+    }
+    const blocks = splitBroadcastTextForGemini(params.text, 2400);
+    const modelOrder = params.preferFlagship
+      ? ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"]
+      : ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"];
+
+    const wavBuffers: Buffer[] = [];
+    for (const block of blocks) {
+      let blockWav: Buffer | null = null;
+      let lastErr: unknown = null;
+      for (const model of modelOrder) {
+        try {
+          const interaction = await ttsAi.interactions.create({
+            model,
+            input: [
+              {
+                type: "text",
+                text: block,
+                annotations: [
+                  {
+                    type: "speech_metadata",
+                    style: params.style,
+                  },
+                ],
+              },
+            ],
+            response_format: { type: "audio" },
+            generation_config: {
+              speech_config: [
+                {
+                  language: "vi-VN",
+                  voice: params.voiceName,
+                },
+              ],
+            },
+            store: false,
+          });
+          const b64 = interaction.output_audio?.data;
+          if (b64) {
+            blockWav = Buffer.from(b64, "base64");
+            break;
+          }
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!blockWav) {
+        throw lastErr instanceof Error ? lastErr : new Error("Không nhận được dữ liệu âm thanh.");
+      }
+      wavBuffers.push(blockWav);
+    }
+    return concatWavBuffers(wavBuffers);
+  }
+
+  app.post("/api/tts/neural", async (req, res) => {
+    try {
+      const {
+        text,
+        voiceId,
+        gender,
+        speed,
+        pitchSemitones,
+        isClonedVoice,
+        referenceId,
+        referenceAudioBase64,
+        referenceAudioMime,
+        referenceText,
+      } = req.body as {
+        text?: string;
+        voiceId?: string;
+        gender?: "Nam" | "Nữ";
+        speed?: number;
+        pitchSemitones?: number;
+        isClonedVoice?: boolean;
+        referenceId?: string;
+        referenceAudioBase64?: string;
+        referenceAudioMime?: string;
+        referenceText?: string;
+      };
+
+      const cleanText = String(text || "").trim();
+      if (!cleanText) {
+        res.status(400).json({ error: "Vui lòng nhập văn bản cần đọc." });
+        return;
+      }
+
+      const safeText = cleanText.slice(0, 8000);
+      const safeVoiceId = String(voiceId || "vi_vieneu_maianh");
+      const inferredMale =
+        safeVoiceId.includes("male") ||
+        safeVoiceId === "vi_vieneu_haidang" ||
+        safeVoiceId === "vi_vieneu_thienminh" ||
+        safeVoiceId === "vi_vieneu_quangson" ||
+        safeVoiceId === "vi_viettel_tienquan" ||
+        safeVoiceId === "vi_viettel_baoquoc";
+      const profile = STUDIO_VOICE_PROFILES[safeVoiceId];
+      const effectiveGender: "Nam" | "Nữ" =
+        gender === "Nam" || gender === "Nữ" ? gender : profile ? profile.gender : inferredMale ? "Nam" : "Nữ";
+      const spd = typeof speed === "number" ? Math.max(0.75, Math.min(1.45, speed)) : 1.0;
+      const ptc = typeof pitchSemitones === "number" ? Math.max(-5, Math.min(5, pitchSemitones)) : 0;
+
+      const ttsInput = {
+        text: safeText,
+        voiceId: safeVoiceId,
+        gender: effectiveGender,
+        speed: spd,
+        pitchSemitones: ptc,
+        isClonedVoice: Boolean(isClonedVoice),
+        referenceId: typeof referenceId === "string" ? referenceId : "",
+        referenceAudioBase64: typeof referenceAudioBase64 === "string" ? referenceAudioBase64 : "",
+        referenceAudioMime: typeof referenceAudioMime === "string" ? referenceAudioMime : "audio/wav",
+        referenceText: typeof referenceText === "string" ? referenceText : "",
+      };
+
+      let result = null;
+      if (embeddedGpuManager.isReady() && (ttsInput.isClonedVoice || Boolean((req.body as { useLocalGpu?: boolean })?.useLocalGpu))) {
+        result = await embeddedGpuManager.trySynthesizeViaLocalGpu(ttsInput);
+      }
+      if (!result) {
+        result = await synthesizeFreeNeuralVietnamese(ttsInput);
+      }
+      res.json(result);
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === "REF_CACHE_MISS") {
+        res.status(409).json({ code: "REF_CACHE_MISS", error: "Cần gửi lại mẫu giọng." });
+        return;
+      }
+      res.status(502).json({
+        error: `Không thể tổng hợp giọng đọc tiếng Việt: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  // Làm ấm trước mẫu giọng thật vào RAM máy chủ & GPU tích hợp (chạy ngầm -> tăng tốc 3x)
+  app.post("/api/tts/prewarm", async (req, res) => {
+    try {
+      const { referenceAudioBase64, referenceAudioMime } = req.body as {
+        referenceAudioBase64?: string;
+        referenceAudioMime?: string;
+      };
+      const prewarmPayload = {
+        referenceAudioBase64: typeof referenceAudioBase64 === "string" ? referenceAudioBase64 : "",
+        referenceAudioMime: typeof referenceAudioMime === "string" ? referenceAudioMime : "audio/wav",
+      };
+      if (embeddedGpuManager.isReady()) {
+        embeddedGpuManager.tryPrewarmViaLocalGpu(prewarmPayload).catch(() => {});
+      }
+      const status = await prewarmClonedVoiceReference(prewarmPayload);
+      res.json(status);
+    } catch {
+      res.json({ warmed: false });
+    }
+  });
+
+  // Quản lý bộ tăng tốc GPU tích hợp sẵn trực tiếp trong app (khi chạy cục bộ trên máy cá nhân)
+  app.get("/api/local-gpu-engine/status", async (_req, res) => {
+    try {
+      const status = await embeddedGpuManager.getStatus();
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post("/api/local-gpu-engine/start", async (req, res) => {
+    try {
+      const { gpuMode, forceRestart } = (req.body || {}) as { gpuMode?: string; forceRestart?: boolean };
+      embeddedGpuManager
+        .setupAndStart({
+          gpuMode: typeof gpuMode === "string" ? gpuMode : "auto",
+          forceRestart: Boolean(forceRestart),
+        })
+        .catch(() => {});
+      const status = await embeddedGpuManager.getStatus();
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post("/api/local-gpu-engine/stop", async (_req, res) => {
+    try {
+      embeddedGpuManager.stop();
+      const status = await embeddedGpuManager.getStatus();
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // Tải gói tăng tốc GPU cục bộ (hỗ trợ cả GPU tích hợp Intel/AMD DirectML & GPU rời NVIDIA CUDA)
+  app.get("/api/local-gpu-engine/download", async (_req, res) => {
+    try {
+      const gpuDir = path.resolve(__dirname, "local-gpu-engine");
+      const files = [
+        "gpu_voice_server.py",
+        "CAI_DAT_VA_CHAY_GPU.bat",
+        "CAI_DAT_VA_CHAY_GPU.sh",
+        "HUONG_DAN_GPU.txt",
+      ];
+      const zip = new JSZip();
+      const folder = zip.folder("Bo_Tang_Toc_GPU_Giong_Noi");
+      if (!folder) {
+        res.status(500).json({ error: "Không thể tạo gói nén GPU." });
+        return;
+      }
+      let added = 0;
+      for (const fname of files) {
+        const full = path.join(gpuDir, fname);
+        if (fs.existsSync(full)) {
+          folder.file(fname, fs.readFileSync(full));
+          added++;
+        }
+      }
+      if (added === 0) {
+        res.status(404).json({ error: "Không tìm thấy bộ mã tăng tốc GPU." });
+        return;
+      }
+      const zipBuffer = await zip.generateAsync({
+        type: "nodebuffer",
+        compression: "DEFLATE",
+        compressionOptions: { level: 6 },
+      });
+      res.setHeader("Content-Type", "application/zip");
+      res.setHeader(
+        "Content-Disposition",
+        'attachment; filename="Bo_Tang_Toc_GPU_Giong_Noi.zip"'
+      );
+      res.setHeader("Content-Length", String(zipBuffer.length));
+      res.send(zipBuffer);
+    } catch (err) {
+      res.status(500).json({
+        error: `Lỗi đóng gói bộ chạy GPU: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  // Giữ tương thích endpoint cũ /api/gemini/tts bằng Interactions API chuẩn mới
   app.post("/api/gemini/tts", async (req, res) => {
     try {
       const { text, voiceName, style, isClonedVoice, clonedStylePrompt, baseVoiceName, speed, pitch } = req.body as {
@@ -331,128 +746,257 @@ async function startServer() {
         return;
       }
 
-      const activeModel = isClonedVoice ? "gemini-3.8-flash-tts" : "gemini-3.8-flash-lite-tts";
-      const targetVoice = (isClonedVoice ? baseVoiceName : voiceName) || "Charon";
+      const targetVoice = (isClonedVoice ? baseVoiceName : voiceName) || "Kore";
       const spd = typeof speed === "number" ? speed : 1.0;
       const ptc = typeof pitch === "number" ? pitch : 0;
-
-      const paceHint =
-        spd < 0.92
-          ? "Speak slightly slowly and deliberately."
-          : spd > 1.08
-          ? "Speak slightly briskly with crisp articulation."
-          : "Steady natural broadcast pace.";
-      const pitchHint =
-        ptc <= -2
-          ? "Use a deeper, lower resonance."
-          : ptc >= 2
-          ? "Use a brighter, slightly higher pitch."
-          : "";
-
       const combinedStyle = [
-        isClonedVoice ? clonedStylePrompt || "Natural Vietnamese speaker" : "",
-        style || "Trang nghiêm, rõ ràng, chuẩn phát thanh viên quân đội Việt Nam",
-        paceHint,
-        pitchHint,
+        isClonedVoice ? clonedStylePrompt || "Giọng phát thanh viên tiếng Việt tự nhiên" : "",
+        style || "Trang nghiêm, rõ ràng, chuẩn phát thanh viên Việt Nam",
+        spd < 0.92 ? "Đọc chậm rãi, rõ từng chữ." : spd > 1.08 ? "Đọc nhanh gọn, dứt khoát." : "",
+        ptc <= -2 ? "Giọng trầm ấm." : ptc >= 2 ? "Giọng thanh sáng." : "",
       ]
         .filter(Boolean)
-        .join(". ");
+        .join(" ");
 
-      const response = await ttsAi.models.generateContent({
-        model: activeModel,
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                text: text.trim().slice(0, 1800),
-                speechMetadata: {
-                  style: combinedStyle,
-                },
-              },
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName: targetVoice,
-              },
-            },
-          },
-        },
+      const wavBuf = await synthesizeGeminiStudioWav({
+        text: text.trim().slice(0, 4800),
+        voiceName: targetVoice,
+        style: combinedStyle,
+        preferFlagship: Boolean(isClonedVoice),
       });
 
-      const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (!base64Audio) {
-        res.status(502).json({ error: "Dịch vụ giọng nói không trả về dữ liệu âm thanh." });
-        return;
-      }
-
-      res.json({ audioBase64: base64Audio, mimeType: "audio/wav" });
+      res.json({ audioBase64: wavBuf.toString("base64"), mimeType: "audio/wav" });
     } catch (err) {
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({ error: formatted.message });
     }
   });
 
-  // 3c. Proxy an toàn hỗ trợ phát Radio Online (.m3u8 / audio stream) nếu máy chủ phát chặn CORS
-  app.get("/api/radio/proxy", async (req, res) => {
-    try {
-      const rawUrl = String(req.query.url || "").trim();
-      let parsedUrl: URL;
+  // 3c. Proxy an toàn hỗ trợ phát Radio Online (.m3u8 / MP3 / Icecast stream)
+  const rewriteM3u8Playlist = (text: string, finalUrl: string): string =>
+    text
+      .split(/\r?\n/)
+      .map((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return line;
+        if (trimmed.startsWith("#")) {
+          return line.replace(/URI="([^"]+)"/g, (match, uriVal: string) => {
+            try {
+              const abs = new URL(uriVal, finalUrl).toString();
+              return `URI="/api/radio/proxy?url=${encodeURIComponent(abs)}"`;
+            } catch {
+              return match;
+            }
+          });
+        }
+        try {
+          const abs = new URL(trimmed, finalUrl).toString();
+          return `/api/radio/proxy?url=${encodeURIComponent(abs)}`;
+        } catch {
+          return line;
+        }
+      })
+      .join("\n");
+
+  const proxyRadioViaNodeHttp = (
+    targetUrl: string,
+    res: express.Response,
+    redirectsLeft = 5
+  ): Promise<void> =>
+    new Promise((resolve, reject) => {
+      let currentUrl: URL;
       try {
-        parsedUrl = new URL(rawUrl);
+        currentUrl = new URL(targetUrl);
       } catch {
-        res.status(400).json({ error: "Đường dẫn stream không hợp lệ." });
-        return;
-      }
-      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-        res.status(400).json({ error: "Chỉ hỗ trợ giao thức HTTP/HTTPS." });
+        reject(new Error("Đường dẫn stream không hợp lệ."));
         return;
       }
 
+      const client = currentUrl.protocol === "https:" ? https : http;
+      const upstreamReq = client.request(
+        currentUrl,
+        {
+          method: "GET",
+          insecureHTTPParser: true,
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            Accept: "*/*",
+            Connection: "keep-alive",
+            "Icy-MetaData": "0",
+          },
+          ...(currentUrl.protocol === "https:" ? { rejectUnauthorized: false } : {}),
+        },
+        (upstreamRes) => {
+          // Hủy timeout kết nối ngay khi đã nhận header để luồng MP3 phát trực tiếp không bao giờ bị ngắt sau 15 giây
+          upstreamReq.setTimeout(0);
+          const status = upstreamRes.statusCode || 502;
+          const location = upstreamRes.headers.location;
+          if ([301, 302, 303, 307, 308].includes(status) && location && redirectsLeft > 0) {
+            upstreamRes.resume();
+            try {
+              const nextUrl = new URL(location, currentUrl).toString();
+              proxyRadioViaNodeHttp(nextUrl, res, redirectsLeft - 1).then(resolve, reject);
+            } catch (err) {
+              reject(err);
+            }
+            return;
+          }
+
+          if (status < 200 || status >= 300) {
+            upstreamRes.resume();
+            reject(new Error(`Luồng radio nguồn phản hồi HTTP ${status}`));
+            return;
+          }
+
+          const finalUrl = currentUrl.toString();
+          const rawCt = upstreamRes.headers["content-type"];
+          const contentType = Array.isArray(rawCt) ? rawCt[0] : rawCt || "application/octet-stream";
+          const lowerCt = contentType.toLowerCase();
+          const lowerPath = currentUrl.pathname.toLowerCase();
+
+          res.setHeader("Access-Control-Allow-Origin", "*");
+          res.setHeader("Cache-Control", "no-cache, no-store");
+          res.setHeader("X-Accel-Buffering", "no");
+
+          if (lowerCt.includes("mpegurl") || lowerPath.endsWith(".m3u8")) {
+            const chunks: Buffer[] = [];
+            upstreamRes.on("data", (chunk: Buffer) => chunks.push(chunk));
+            upstreamRes.on("end", () => {
+              if (!res.headersSent) {
+                const text = Buffer.concat(chunks).toString("utf-8");
+                const rewritten = rewriteM3u8Playlist(text, finalUrl);
+                res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+                res.send(rewritten);
+              }
+              resolve();
+            });
+            upstreamRes.on("error", reject);
+            return;
+          }
+
+          res.setHeader("Content-Type", contentType);
+          const contentLength = upstreamRes.headers["content-length"];
+          if (contentLength) {
+            res.setHeader("Content-Length", contentLength);
+          }
+          res.flushHeaders();
+
+          res.on("close", () => {
+            try {
+              upstreamReq.destroy();
+              upstreamRes.destroy();
+            } catch {
+              // ignore
+            }
+          });
+          upstreamRes.on("error", () => {
+            if (!res.writableEnded) res.end();
+            resolve();
+          });
+          upstreamRes.on("end", () => resolve());
+          upstreamRes.pipe(res);
+        }
+      );
+
+      upstreamReq.setTimeout(15000, () => {
+        upstreamReq.destroy(new Error("Hết thời gian kết nối luồng radio nguồn."));
+      });
+      upstreamReq.on("error", reject);
+      res.on("close", () => {
+        if (!res.writableEnded) {
+          try {
+            upstreamReq.destroy();
+          } catch {
+            // ignore
+          }
+        }
+      });
+      upstreamReq.end();
+    });
+
+  app.get("/api/radio/proxy", async (req, res) => {
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    const rawUrl = String(req.query.url || "").trim();
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl);
+    } catch {
+      res.status(400).json({ error: "Đường dẫn stream không hợp lệ." });
+      return;
+    }
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      res.status(400).json({ error: "Chỉ hỗ trợ giao thức HTTP/HTTPS." });
+      return;
+    }
+
+    try {
       const upstream = await fetch(parsedUrl.toString(), {
-        headers: { "User-Agent": "Mozilla/5.0" },
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+          Accept: "*/*",
+        },
+        redirect: "follow",
+        signal: abortController.signal,
       });
       if (!upstream.ok || !upstream.body) {
-        res.status(upstream.status || 502).json({ error: "Không thể kết nối luồng radio nguồn." });
-        return;
+        throw new Error(`HTTP ${upstream.status}`);
       }
 
+      const finalUrl = upstream.url || parsedUrl.toString();
       const contentType = upstream.headers.get("content-type") || "application/octet-stream";
-      res.setHeader("Content-Type", contentType);
-      res.setHeader("Access-Control-Allow-Origin", "*");
+      const lowerCt = contentType.toLowerCase();
+      const lowerPath = new URL(finalUrl).pathname.toLowerCase();
 
-      // Nếu là playlist m3u8 thì viết lại các đường dẫn tương đối qua proxy
-      if (
-        contentType.includes("mpegurl") ||
-        parsedUrl.pathname.toLowerCase().endsWith(".m3u8")
-      ) {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Cache-Control", "no-cache, no-store");
+
+      if (lowerCt.includes("mpegurl") || lowerPath.endsWith(".m3u8")) {
         const text = await upstream.text();
-        const rewritten = text
-          .split(/\r?\n/)
-          .map((line) => {
-            const trimmed = line.trim();
-            if (!trimmed || trimmed.startsWith("#")) return line;
-            try {
-              const abs = new URL(trimmed, parsedUrl).toString();
-              return `/api/radio/proxy?url=${encodeURIComponent(abs)}`;
-            } catch {
-              return line;
-            }
-          })
-          .join("\n");
+        const rewritten = rewriteM3u8Playlist(text, finalUrl);
+        res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
         res.send(rewritten);
         return;
       }
 
-      const arrayBuf = await upstream.arrayBuffer();
-      res.send(Buffer.from(arrayBuf));
-    } catch (err) {
-      res.status(502).json({ error: `Lỗi kết nối Radio Online: ${err instanceof Error ? err.message : String(err)}` });
+      res.setHeader("Content-Type", contentType);
+      const contentLength = upstream.headers.get("content-length");
+      if (contentLength) {
+        res.setHeader("Content-Length", contentLength);
+      }
+
+      const { Readable } = await import("stream");
+      const nodeStream = Readable.fromWeb(upstream.body as unknown as import("stream/web").ReadableStream);
+      nodeStream.on("error", () => {
+        if (!res.writableEnded) res.end();
+      });
+      res.on("close", () => {
+        try {
+          nodeStream.destroy();
+        } catch {
+          // ignore
+        }
+      });
+      nodeStream.pipe(res);
+    } catch (fetchErr) {
+      if (abortController.signal.aborted || res.headersSent) return;
+      try {
+        await proxyRadioViaNodeHttp(parsedUrl.toString(), res);
+      } catch (fallbackErr) {
+        if (abortController.signal.aborted || res.headersSent) return;
+        const msg =
+          fallbackErr instanceof Error
+            ? fallbackErr.message
+            : fetchErr instanceof Error
+            ? fetchErr.message
+            : String(fallbackErr);
+        res.status(502).json({ error: `Lỗi kết nối Radio Online: ${msg}` });
+      }
     }
   });
 
@@ -610,6 +1154,42 @@ async function startServer() {
     }
   });
 
+  // Phục vụ tường minh các tệp mô hình giọng nói Offline (/tts-engine/*) với đúng Content-Type nhị phân
+  const ttsEngineMimeMap: Record<string, string> = {
+    ".wasm": "application/wasm",
+    ".data": "application/octet-stream",
+    ".onnx": "application/octet-stream",
+    ".json": "application/json; charset=utf-8",
+  };
+  app.use("/tts-engine", (req, res) => {
+    const cleanRel = path.normalize(decodeURIComponent(req.path || "")).replace(/^([/\\])+/, "");
+    const searchRoots = [
+      path.resolve(__dirname, "public", "tts-engine"),
+      path.resolve(__dirname, "dist", "tts-engine"),
+    ];
+    for (const rootDir of searchRoots) {
+      const candidate = path.join(rootDir, cleanRel);
+      if (!candidate.startsWith(rootDir)) {
+        res.status(403).send("Forbidden");
+        return;
+      }
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        const ext = path.extname(candidate).toLowerCase();
+        const stat = fs.statSync(candidate);
+        res.setHeader("Content-Type", ttsEngineMimeMap[ext] || "application/octet-stream");
+        res.setHeader("Content-Length", String(stat.size));
+        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        if (req.method === "HEAD") {
+          res.status(200).end();
+          return;
+        }
+        fs.createReadStream(candidate).pipe(res);
+        return;
+      }
+    }
+    res.status(404).type("text/plain").send("Not Found");
+  });
+
   // Phục vụ Vite trong môi trường phát triển hoặc dist/ trong production
   if (process.env.NODE_ENV === "production" && fs.existsSync(path.resolve(__dirname, "dist"))) {
     const distDir = path.resolve(__dirname, "dist");
@@ -629,6 +1209,7 @@ async function startServer() {
   const PORT = 3000;
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Tro Ly Truyen Thanh AI server listening on http://localhost:${PORT}`);
+    warmupBingNeuralToken().catch(() => {});
   });
 }
 

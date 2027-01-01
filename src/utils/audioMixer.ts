@@ -5,6 +5,7 @@ import {
   StudioSlot,
   TrackKey,
 } from '../types';
+import { encodeAudioBufferToMp3 } from './mp3Encoder';
 
 function encodeWavFromAudioBuffer(buffer: AudioBuffer): Blob {
   const numChannels = Math.min(2, buffer.numberOfChannels);
@@ -155,8 +156,8 @@ export async function processSpeechWav(
     src.connect(offline.destination);
     src.start(0);
     const rendered = await offline.startRendering();
-    const wavBlob = encodeWavFromAudioBuffer(rendered);
-    const outUrl = await blobToDataUrl(wavBlob);
+    const mp3Blob = encodeAudioBufferToMp3(rendered, 128);
+    const outUrl = await blobToDataUrl(mp3Blob);
     return { dataUrl: outUrl, durationSec: rendered.duration };
   } finally {
     probeCtx.close().catch(() => {});
@@ -517,25 +518,44 @@ export function buildBroadcastEffectsChain(
   return { input, output: safetyLimiter };
 }
 
+export interface LiveEffectsPreviewHandle {
+  pause: () => Promise<void>;
+  resume: () => Promise<void>;
+  stop: () => void;
+  getCurrentTime: () => number;
+  durationSec: number;
+  isPaused: () => boolean;
+}
+
 /**
  * Nghe thử trực tiếp 1 tệp âm thanh qua chuỗi hiệu ứng phòng thu (Reverb, Echo, Compressor) ngay lập tức.
+ * Hỗ trợ đầy đủ Tạm dừng / Tiếp tục / Dừng và đọc thời gian thực.
  */
 export async function playClipWithLiveEffects(
   audioUrl: string,
   effects: StudioAudioEffectsConfig,
   onEnded?: () => void
-): Promise<{ stop: () => void }> {
+): Promise<LiveEffectsPreviewHandle> {
   const AudioCtx =
     window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const ctx = new AudioCtx();
   let stopped = false;
+  let paused = false;
 
   try {
     const buffer = await decodeUrlToBuffer(ctx, audioUrl);
     if (stopped) {
       ctx.close().catch(() => {});
-      return { stop: () => {} };
+      return {
+        pause: async () => {},
+        resume: async () => {},
+        stop: () => {},
+        getCurrentTime: () => 0,
+        durationSec: 0,
+        isPaused: () => false,
+      };
     }
+
     const src = ctx.createBufferSource();
     src.buffer = buffer;
 
@@ -561,12 +581,34 @@ export async function playClipWithLiveEffects(
       }, tailMs);
     };
 
+    const startedAtCtxTime = ctx.currentTime;
     src.start(0);
 
     return {
+      durationSec: buffer.duration,
+      isPaused: () => paused,
+      getCurrentTime: () => {
+        if (stopped) return buffer.duration;
+        return Math.max(0, Math.min(buffer.duration, ctx.currentTime - startedAtCtxTime));
+      },
+      pause: async () => {
+        if (stopped || paused) return;
+        paused = true;
+        if (ctx.state === 'running') {
+          await ctx.suspend().catch(() => {});
+        }
+      },
+      resume: async () => {
+        if (stopped || !paused) return;
+        paused = false;
+        if (ctx.state === 'suspended') {
+          await ctx.resume().catch(() => {});
+        }
+      },
       stop: () => {
         if (stopped) return;
         stopped = true;
+        paused = false;
         if (closeTimer !== null) window.clearTimeout(closeTimer);
         try {
           src.stop();
@@ -817,8 +859,8 @@ export async function renderFullStudioProgramWav(params: {
     }
 
     const rendered = await offline.startRendering();
-    const wavBlob = encodeWavFromAudioBuffer(rendered);
-    const dataUrl = await blobToDataUrl(wavBlob);
+    const mp3Blob = encodeAudioBufferToMp3(rendered, 128);
+    const dataUrl = await blobToDataUrl(mp3Blob);
     return {
       dataUrl,
       durationSec: rendered.duration,
@@ -835,3 +877,295 @@ export async function renderFullStudioProgramWav(params: {
     probeCtx.close().catch(() => {});
   }
 }
+
+export interface LiveTimelinePlaybackParams {
+  slots: StudioSlot[];
+  tracks: AudioTrackConfig[];
+  gapMs: number;
+  voiceVolumePct?: number;
+  fromSec: number;
+  onTick?: (currentSec: number) => void;
+  onEnded?: (endedAtSec: number) => void;
+}
+
+export interface LiveTimelineEngine {
+  play: (params: LiveTimelinePlaybackParams) => Promise<{ totalDurationSec: number; startedAtSec: number }>;
+  pause: () => number;
+  stop: () => void;
+  getCurrentTime: () => number;
+  isPlaying: () => boolean;
+  dispose: () => void;
+}
+
+/**
+ * Bộ phát đa rãnh thời gian thực kiểu CapCut (Web Audio API trực tiếp, không cần chờ xuất MP3):
+ * - Giải mã & lưu đệm AudioBuffer theo URL -> nhấn Play phát ngay lập tức (< 5ms)
+ * - Nhấn Tạm dừng dừng đúng tại mili-giây hiện tại, nhấn Play lại chạy tiếp đúng vị trí đó
+ * - Tự chạy song song tất cả các rãnh (Nhạc dạo, Giọng đọc, Nhạc nền, rãnh tự tạo) kèm Mute/Volume/Trim/Fade
+ */
+export function createLiveTimelineEngine(): LiveTimelineEngine {
+  let audioCtx: AudioContext | null = null;
+  const decodedCache = new Map<string, AudioBuffer>();
+  const synthCache = new Map<string, AudioBuffer>();
+  let activeSources: AudioBufferSourceNode[] = [];
+  let rafId: number | null = null;
+  let playing = false;
+  let anchorCtxTime = 0;
+  let anchorTimelineSec = 0;
+  let currentTotalDur = 0;
+  let currentPosSec = 0;
+  let sessionToken = 0;
+
+  const ensureCtx = async (): Promise<AudioContext> => {
+    if (!audioCtx || audioCtx.state === 'closed') {
+      const AudioCtx =
+        window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      audioCtx = new AudioCtx();
+    }
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume().catch(() => {});
+    }
+    return audioCtx;
+  };
+
+  const stopSourcesOnly = () => {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    for (const src of activeSources) {
+      try {
+        src.onended = null;
+        src.stop();
+        src.disconnect();
+      } catch {
+        // ignore already stopped
+      }
+    }
+    activeSources = [];
+  };
+
+  const getCurrentTime = () => {
+    if (!playing || !audioCtx) return currentPosSec;
+    const elapsed = Math.max(0, audioCtx.currentTime - anchorCtxTime);
+    return Math.min(currentTotalDur, anchorTimelineSec + elapsed);
+  };
+
+  const resolveSlotBuffer = async (ctx: AudioContext, slot: StudioSlot): Promise<AudioBuffer | null> => {
+    if (slot.audioUrl) {
+      const cached = decodedCache.get(slot.audioUrl);
+      if (cached) return cached;
+      try {
+        const decoded = await decodeUrlToBuffer(ctx, slot.audioUrl);
+        if (decodedCache.size > 48) {
+          const oldest = decodedCache.keys().next().value;
+          if (oldest) decodedCache.delete(oldest);
+        }
+        decodedCache.set(slot.audioUrl, decoded);
+        return decoded;
+      } catch {
+        // fall through to synthesized chime/bgm if available
+      }
+    }
+
+    if (slot.itemType === 'intro_music') {
+      const key = `chime:opening:${ctx.sampleRate}`;
+      let buf = synthCache.get(key);
+      if (!buf) {
+        buf = buildMilitaryChimeBuffer(ctx, 'opening');
+        synthCache.set(key, buf);
+      }
+      return buf;
+    }
+    if (slot.itemType === 'outro_music') {
+      const key = `chime:closing:${ctx.sampleRate}`;
+      let buf = synthCache.get(key);
+      if (!buf) {
+        buf = buildMilitaryChimeBuffer(ctx, 'closing');
+        synthCache.set(key, buf);
+      }
+      return buf;
+    }
+    if (slot.itemType === 'bgm_music') {
+      const preset = slot.bgmPresetId && slot.bgmPresetId !== 'none' ? slot.bgmPresetId : 'ceremonial';
+      const dur = Math.max(1, Math.round(estimateClipDurationSec(slot) * 2) / 2);
+      const key = `bgm:${preset}:${dur}:${ctx.sampleRate}`;
+      let buf = synthCache.get(key);
+      if (!buf) {
+        const sr = ctx.sampleRate;
+        const padBuf = ctx.createBuffer(1, Math.max(sr, Math.ceil(dur * sr)), sr);
+        renderBackgroundPadLoop(padBuf.getChannelData(0), sr, preset, 0.55);
+        synthCache.set(key, padBuf);
+        buf = padBuf;
+      }
+      return buf;
+    }
+    return null;
+  };
+
+  return {
+    play: async ({ slots, tracks, gapMs, voiceVolumePct = 100, fromSec, onTick, onEnded }) => {
+      const myToken = ++sessionToken;
+      stopSourcesOnly();
+      playing = false;
+
+      const ctx = await ensureCtx();
+      if (myToken !== sessionToken) {
+        return { totalDurationSec: currentTotalDur, startedAtSec: currentPosSec };
+      }
+
+      const layout = computeEstimatedTimelineLayout(slots, gapMs);
+      const placementById = new Map(layout.placements.map((p) => [p.slotId, p]));
+      const hasAnySolo = tracks.some((t) => t.solo);
+      const isTrackAudible = (key: TrackKey) => {
+        const tr = tracks.find((t) => t.id === key || t.key === key);
+        if (!tr) return true;
+        if (tr.muted) return false;
+        if (hasAnySolo) return tr.solo;
+        return true;
+      };
+      const getTrackGain = (key: TrackKey) => {
+        const tr = tracks.find((t) => t.id === key || t.key === key);
+        return tr ? tr.volumePct / 100 : 1;
+      };
+
+      const prepared = await Promise.all(
+        slots.map(async (slot) => {
+          const trackKey = getSlotTrackKey(slot);
+          if (!isTrackAudible(trackKey)) return null;
+          const buffer = await resolveSlotBuffer(ctx, slot);
+          if (!buffer) return null;
+          const rawDur = buffer.duration;
+          const trimStart = Math.max(0, Math.min(rawDur - 0.08, slot.trimStartSec ?? 0));
+          const trimEnd =
+            slot.trimEndSec && slot.trimEndSec > trimStart ? Math.min(rawDur, slot.trimEndSec) : rawDur;
+          const playDur = Math.max(0.1, trimEnd - trimStart);
+          const planned = placementById.get(slot.id);
+          const startSec = Math.max(0, planned ? planned.startSec : 0);
+          return { slot, buffer, trackKey, startSec, trimStart, playDur };
+        })
+      );
+
+      if (myToken !== sessionToken) {
+        return { totalDurationSec: currentTotalDur, startedAtSec: currentPosSec };
+      }
+
+      const segments = prepared.filter((x): x is NonNullable<typeof x> => Boolean(x));
+      const maxEndFromClips = segments.reduce((m, s) => Math.max(m, s.startSec + s.playDur), 0);
+      const totalDur = Math.max(maxEndFromClips, layout.totalDurationSec, 1);
+      const safeStart = fromSec >= Math.max(0, totalDur - 0.08) ? 0 : Math.max(0, fromSec);
+
+      currentTotalDur = totalDur;
+      anchorTimelineSec = safeStart;
+      currentPosSec = safeStart;
+
+      const masterComp = ctx.createDynamicsCompressor();
+      masterComp.threshold.value = -3;
+      masterComp.knee.value = 12;
+      masterComp.ratio.value = 4;
+      masterComp.attack.value = 0.005;
+      masterComp.release.value = 0.15;
+      masterComp.connect(ctx.destination);
+
+      const now = ctx.currentTime + 0.02;
+      anchorCtxTime = now;
+
+      const scheduled: AudioBufferSourceNode[] = [];
+      for (const seg of segments) {
+        const segEnd = seg.startSec + seg.playDur;
+        if (segEnd <= safeStart + 0.01) continue;
+
+        const offsetIntoPlay = Math.max(0, safeStart - seg.startSec);
+        const startDelay = Math.max(0, seg.startSec - safeStart);
+        const remainingDur = seg.playDur - offsetIntoPlay;
+        if (remainingDur <= 0.02) continue;
+
+        const src = ctx.createBufferSource();
+        src.buffer = seg.buffer;
+
+        const gainNode = ctx.createGain();
+        const trackGain = getTrackGain(seg.trackKey);
+        const clipGain = (seg.slot.volumePct ?? 100) / 100;
+        const roleScale = seg.slot.itemType === 'speech' ? voiceVolumePct / 100 : 1.0;
+        const baseGain = Math.max(0.0001, trackGain * clipGain * roleScale);
+
+        const fadeIn = Math.min(seg.playDur * 0.45, Math.max(0, seg.slot.fadeInSec ?? 0.03));
+        const fadeOut = Math.min(seg.playDur * 0.45, Math.max(0, seg.slot.fadeOutSec ?? 0.05));
+        const absStart = now + startDelay;
+        const absEnd = absStart + remainingDur;
+
+        if (offsetIntoPlay === 0 && fadeIn > 0.01) {
+          gainNode.gain.setValueAtTime(0.0001, absStart);
+          gainNode.gain.linearRampToValueAtTime(baseGain, absStart + Math.min(fadeIn, remainingDur));
+        } else {
+          gainNode.gain.setValueAtTime(baseGain, absStart);
+        }
+
+        if (fadeOut > 0.01 && remainingDur > 0.05) {
+          const fadeOutStart = Math.max(absStart, absEnd - Math.min(fadeOut, remainingDur));
+          gainNode.gain.setValueAtTime(baseGain, fadeOutStart);
+          gainNode.gain.linearRampToValueAtTime(0.0001, absEnd);
+        }
+
+        src.connect(gainNode);
+        gainNode.connect(masterComp);
+        src.start(absStart, seg.trimStart + offsetIntoPlay, remainingDur);
+        scheduled.push(src);
+      }
+
+      activeSources = scheduled;
+      playing = true;
+
+      const tick = () => {
+        if (!playing || myToken !== sessionToken) return;
+        const pos = getCurrentTime();
+        currentPosSec = pos;
+        onTick?.(pos);
+        if (pos >= currentTotalDur - 0.02) {
+          playing = false;
+          stopSourcesOnly();
+          currentPosSec = currentTotalDur;
+          onTick?.(currentTotalDur);
+          onEnded?.(currentTotalDur);
+          return;
+        }
+        rafId = requestAnimationFrame(tick);
+      };
+      rafId = requestAnimationFrame(tick);
+
+      return { totalDurationSec: totalDur, startedAtSec: safeStart };
+    },
+
+    pause: () => {
+      sessionToken++;
+      const pos = getCurrentTime();
+      playing = false;
+      currentPosSec = pos;
+      stopSourcesOnly();
+      return pos;
+    },
+
+    stop: () => {
+      sessionToken++;
+      playing = false;
+      currentPosSec = 0;
+      anchorTimelineSec = 0;
+      stopSourcesOnly();
+    },
+
+    getCurrentTime,
+    isPlaying: () => playing,
+    dispose: () => {
+      sessionToken++;
+      playing = false;
+      stopSourcesOnly();
+      decodedCache.clear();
+      synthCache.clear();
+      if (audioCtx && audioCtx.state !== 'closed') {
+        audioCtx.close().catch(() => {});
+      }
+      audioCtx = null;
+    },
+  };
+}
+

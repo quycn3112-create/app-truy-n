@@ -902,8 +902,8 @@ export const NewsManagerPanel: React.FC<NewsManagerPanelProps> = ({
                         <div className="flex items-center gap-1.5">
                           <a
                             href={item.audioUrl}
-                            download={`${item.title.replace(/[^\w\s-]/g, '').replace(/\s+/g, '_') || 'am_thanh'}.wav`}
-                            title="Tải xuống máy"
+                            download={`${item.title.replace(/[^\w\s-]/g, '').replace(/\s+/g, '_') || 'am_thanh'}.mp3`}
+                            title="Tải MP3 xuống máy"
                             className="p-2 rounded-lg border border-[#DFD8CC] bg-white text-[#5C534D] hover:text-[#244C8F] transition-colors"
                           >
                             <Download className="w-3.5 h-3.5" />

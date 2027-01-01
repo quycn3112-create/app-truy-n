@@ -1,0 +1,30 @@
+======================================================================
+  HƯỚNG DẪN CHẠY TĂNG TỐC GPU MÁY TÍNH (CẢ CARD TÍCH HỢP & CARD RỜI)
+======================================================================
+
+Bộ chạy cục bộ này giúp nhân bản giọng thật và đọc văn bản chạy TRỰC TIẾP
+trên GPU máy tính của bạn (~0.5 - 2 giây/câu, không phụ thuộc máy chủ mạng):
+
+- Card rời NVIDIA (RTX / GTX): Tự chạy CUDA cực nhanh (~0.5 - 1 giây/câu)
+- Card tích hợp Intel (UHD / Iris Xe / Arc) & AMD Radeon iGPU / RX:
+  Tự chạy qua DirectML (DirectX 12 trên Windows 10/11, không cần cài CUDA!)
+- Máy Mac (M1 / M2 / M3 / M4): Tự chạy qua Apple CoreML GPU
+
+CÁCH CHẠY CHỈ 3 BƯỚC:
+1. Giải nén thư mục này ra một chỗ cố định (ví dụ: D:\TangTocGPU).
+2. Trên Windows: Nháy đúp tệp  CAI_DAT_VA_CHAY_GPU.bat
+   Trên Mac/Linux: Mở Terminal chạy  bash CAI_DAT_VA_CHAY_GPU.sh
+   (Lần đầu tự cài thư viện ONNX gọn nhẹ & tải mô hình ~350MB.
+   Các lần sau mở lên là chạy ngay trong 3 giây!)
+3. Giữ cửa sổ đen đó mở rồi quay lại trang web / phần mềm:
+   Ứng dụng sẽ TỰ ĐỘNG kết nối tới http://127.0.0.1:8787 và hiện màu xanh
+   "Đã kết nối GPU máy tính".
+
+MẸO CHỌN CARD TÍCH HỢP HOẶC CARD RỜI (NẾU MÁY CÓ CẢ 2 CARD):
+- Muốn đổi lại lựa chọn giữa NVIDIA CUDA và DirectML:
+  Xóa tệp ẩn ".gpu_backend_mode" rồi chạy lại CAI_DAT_VA_CHAY_GPU.bat.
+- Muốn ép chạy trên card tích hợp cụ thể:
+  Chạy lệnh: .venv_gpu\Scripts\python.exe gpu_voice_server.py --gpu-mode integrated
+- Muốn ép chạy trên card rời cụ thể:
+  Chạy lệnh: .venv_gpu\Scripts\python.exe gpu_voice_server.py --gpu-mode discrete
+======================================================================

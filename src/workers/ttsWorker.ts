@@ -8,13 +8,74 @@ interface PiperVoiceConfig {
   audio: { sample_rate: number };
   espeak: { voice: string };
   inference: { noise_scale: number; length_scale: number; noise_w: number };
+  num_symbols?: number;
   num_speakers?: number;
   speaker_id_map?: Record<string, number>;
+  phoneme_id_map?: Record<string, number[]>;
 }
 
 interface LoadedModelBundle {
   session: ort.InferenceSession;
   config: PiperVoiceConfig;
+  actualModelId: OfflineModelId;
+  executionProvider: 'webgpu' | 'wasm';
+  onnxBuf?: ArrayBuffer;
+}
+
+/**
+ * Lọc sạch mọi mã âm vị vượt quá phạm vi bảng nhúng [0, numSymbols - 1] của mô hình ONNX.
+ * Ngăn triệt để lỗi Gather out-of-bounds (ví dụ idx=134 trong khi VIVOS chỉ có 130 ký hiệu 0..129).
+ */
+function sanitizePhonemeIds(rawIds: number[], config: PiperVoiceConfig): number[] {
+  let numSymbols = typeof config.num_symbols === 'number' && config.num_symbols > 0 ? config.num_symbols : 0;
+  if (!numSymbols && config.phoneme_id_map) {
+    let maxId = 0;
+    for (const arr of Object.values(config.phoneme_id_map)) {
+      if (Array.isArray(arr)) {
+        for (const id of arr) {
+          if (typeof id === 'number' && id > maxId) maxId = id;
+        }
+      }
+    }
+    numSymbols = maxId > 0 ? maxId + 1 : 130;
+  }
+  if (!numSymbols) numSymbols = 130;
+
+  const cleaned: number[] = [];
+  for (let i = 0; i < rawIds.length; i++) {
+    const id = rawIds[i];
+    if (!Number.isInteger(id) || id < 0 || id >= numSymbols) {
+      continue;
+    }
+    // Bỏ pad 0 trùng lặp liên tiếp nếu một ký hiệu vượt ngưỡng nằm giữa hai dấu 0 vừa bị loại bỏ
+    if (id === 0 && cleaned.length > 0 && cleaned[cleaned.length - 1] === 0) {
+      continue;
+    }
+    cleaned.push(id);
+  }
+
+  if (cleaned.length < 3) {
+    return [1, 0, 3, 0, 2];
+  }
+  if (cleaned[0] !== 1 && numSymbols > 1) {
+    cleaned.unshift(1);
+  }
+  if (cleaned[cleaned.length - 1] !== 2 && numSymbols > 2) {
+    cleaned.push(2);
+  }
+  return cleaned;
+}
+
+function isLikelyHtmlPayload(buf: ArrayBuffer): boolean {
+  if (buf.byteLength < 12) return false;
+  const head = new Uint8Array(buf, 0, Math.min(64, buf.byteLength));
+  let idx = 0;
+  while (idx < head.length && (head[idx] === 0x20 || head[idx] === 0x09 || head[idx] === 0x0a || head[idx] === 0x0d)) {
+    idx++;
+  }
+  if (idx >= head.length || head[idx] !== 0x3c) return false; // '<'
+  const snippet = new TextDecoder('utf-8').decode(head.subarray(idx)).toLowerCase();
+  return snippet.startsWith('<!doctype') || snippet.startsWith('<html') || snippet.startsWith('<head');
 }
 
 interface SynthChunkInput {
@@ -22,8 +83,11 @@ interface SynthChunkInput {
   pauseMs: number;
 }
 
+type GpuPreference = 'auto' | 'discrete' | 'integrated' | 'cpu';
+
 type WorkerInboundMessage =
-  | { type: 'warmup'; modelId: OfflineModelId; secondaryModelId?: OfflineModelId }
+  | { type: 'warmup'; modelId: OfflineModelId; secondaryModelId?: OfflineModelId; gpuPreference?: GpuPreference }
+  | { type: 'setGpuPreference'; gpuPreference: GpuPreference }
   | { type: 'cancel'; requestId: number }
   | {
       type: 'synthesize';
@@ -37,15 +101,29 @@ type WorkerInboundMessage =
       noiseScale: number;
       noiseW: number;
       voiceDisplayHint?: string;
+      gpuPreference?: GpuPreference;
     };
 
-const LOCAL_MODEL_CACHE_NAME = 'inapp-tts-models-v2';
-const LOCAL_ENGINE_CACHE_NAME = 'inapp-tts-engine-v2';
+const LOCAL_MODEL_CACHE_NAME = 'inapp-tts-models-v4';
+const LOCAL_ENGINE_CACHE_NAME = 'inapp-tts-engine-v4';
+
+const PIPER_WASM_MIRRORS = [
+  'https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@1.0.0/build/piper_phonemize.wasm',
+  'https://unpkg.com/@diffusionstudio/piper-wasm@1.0.0/build/piper_phonemize.wasm',
+];
+const PIPER_DATA_MIRRORS = [
+  'https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@1.0.0/build/piper_phonemize.data',
+  'https://unpkg.com/@diffusionstudio/piper-wasm@1.0.0/build/piper_phonemize.data',
+];
+const MODEL_HF_PATHS: Record<OfflineModelId, string> = {
+  'vi_VN-vivos-x_low': 'vi/vi_VN/vivos/x_low/vi_VN-vivos-x_low.onnx',
+  'vi_VN-vais1000-medium': 'vi/vi_VN/vais1000/medium/vi_VN-vais1000-medium.onnx',
+};
 
 const sessionCache = new Map<OfflineModelId, LoadedModelBundle>();
 const modelLoadPromises = new Map<OfflineModelId, Promise<LoadedModelBundle>>();
 let phonemizerAssetsPromise: Promise<{ wasm: ArrayBuffer; data: ArrayBuffer }> | null = null;
-let ortConfigured = false;
+let ortConfigPromise: Promise<void> | null = null;
 
 // Bộ nhớ đệm âm vị và PCM theo câu để đọc lại hoặc tinh chỉnh âm sắc gần như tức thì (0ms)
 const phonemeCache = new Map<string, number[]>();
@@ -54,6 +132,7 @@ const MAX_PHONEME_CACHE = 400;
 const MAX_PCM_CACHE = 90;
 
 const cancelledRequests = new Set<number>();
+let activeGpuPreference: GpuPreference = 'auto';
 
 function setLru<K, V>(map: Map<K, V>, key: K, value: V, limit: number) {
   if (map.has(key)) map.delete(key);
@@ -64,40 +143,67 @@ function setLru<K, V>(map: Map<K, V>, key: K, value: V, limit: number) {
   }
 }
 
-function configureOrtOnce() {
-  if (ortConfigured) return;
-  ortConfigured = true;
-  ort.env.wasm.wasmPaths = '/tts-engine/';
-  ort.env.wasm.simd = true;
-  const canUseThreads = typeof self.crossOriginIsolated !== 'undefined' && self.crossOriginIsolated;
-  ort.env.wasm.numThreads = canUseThreads ? Math.min(4, self.navigator?.hardwareConcurrency || 2) : 1;
+function resolveEngineUrl(relPath: string): string {
+  try {
+    return new URL(relPath, self.location.origin).href;
+  } catch {
+    return relPath;
+  }
 }
 
-async function loadBundledAsset(
-  cacheName: string,
-  localUrl: string,
-  contentType: string,
+async function ensureOrtConfigured(): Promise<void> {
+  if (!ortConfigPromise) {
+    ortConfigPromise = (async () => {
+      // Luôn dùng chế độ đơn luồng SIMD nội bộ để không phụ thuộc ort-wasm-threaded.worker.js hay COOP/COEP
+      ort.env.wasm.numThreads = 1;
+      ort.env.wasm.simd = true;
+      ort.env.wasm.proxy = false;
+
+      let useLocalOrt = false;
+      try {
+        const probeUrl = resolveEngineUrl('/tts-engine/ort-wasm-simd.wasm');
+        const headResp = await fetch(probeUrl, { method: 'HEAD' });
+        const ct = (headResp.headers.get('content-type') || '').toLowerCase();
+        const cl = Number(headResp.headers.get('content-length') || '0');
+        if (headResp.ok && !ct.includes('text/html') && (cl === 0 || cl > 100_000)) {
+          useLocalOrt = true;
+        }
+      } catch {
+        useLocalOrt = false;
+      }
+
+      if (useLocalOrt) {
+        ort.env.wasm.wasmPaths = {
+          'ort-wasm.wasm': resolveEngineUrl('/tts-engine/ort-wasm.wasm'),
+          'ort-wasm-simd.wasm': resolveEngineUrl('/tts-engine/ort-wasm-simd.wasm'),
+          'ort-wasm-threaded.wasm': resolveEngineUrl('/tts-engine/ort-wasm-threaded.wasm'),
+          'ort-wasm-simd-threaded.wasm': resolveEngineUrl('/tts-engine/ort-wasm-simd-threaded.wasm'),
+        };
+      } else {
+        const cdnBase = 'https://cdnjs.cloudflare.com/ajax/libs/onnxruntime-web/1.18.0/';
+        ort.env.wasm.wasmPaths = {
+          'ort-wasm.wasm': `${cdnBase}ort-wasm.wasm`,
+          'ort-wasm-simd.wasm': `${cdnBase}ort-wasm-simd.wasm`,
+          'ort-wasm-threaded.wasm': `${cdnBase}ort-wasm-threaded.wasm`,
+          'ort-wasm-simd-threaded.wasm': `${cdnBase}ort-wasm-simd-threaded.wasm`,
+        };
+      }
+    })();
+  }
+  return ortConfigPromise;
+}
+
+async function fetchValidatedBinary(
+  url: string,
   onDownloadProgress?: (loaded: number, total: number) => void
 ): Promise<ArrayBuffer> {
-  if (typeof caches !== 'undefined') {
-    try {
-      const cache = await caches.open(cacheName);
-      const hit = await cache.match(localUrl);
-      if (hit) {
-        const buf = await hit.arrayBuffer();
-        if (buf.byteLength > 0) {
-          onDownloadProgress?.(buf.byteLength, buf.byteLength);
-          return buf;
-        }
-      }
-    } catch {
-      // Bỏ qua lỗi bộ nhớ đệm trong worker
-    }
-  }
-
-  const resp = await fetch(localUrl);
+  const resp = await fetch(url);
   if (!resp.ok) {
-    throw new Error(`Không thể nạp tài nguyên giọng đọc tích hợp (${resp.status}).`);
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  const respType = (resp.headers.get('content-type') || '').toLowerCase();
+  if (respType.includes('text/html')) {
+    throw new Error('Phản hồi trả về HTML thay vì tệp nhị phân');
   }
 
   const total = Number(resp.headers.get('Content-Length') || 0);
@@ -128,11 +234,64 @@ async function loadBundledAsset(
     onDownloadProgress?.(buf.byteLength, total || buf.byteLength);
   }
 
+  if (buf.byteLength === 0 || isLikelyHtmlPayload(buf)) {
+    throw new Error('Dữ liệu nhận về không phải tệp mô hình hợp lệ');
+  }
+
+  return buf;
+}
+
+async function loadBundledAsset(
+  cacheName: string,
+  localUrl: string,
+  contentType: string,
+  onDownloadProgress?: (loaded: number, total: number) => void,
+  fallbackUrls: string[] = []
+): Promise<ArrayBuffer> {
+  const fullUrl = resolveEngineUrl(localUrl);
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(cacheName);
+      const hit = await cache.match(fullUrl);
+      if (hit) {
+        const buf = await hit.arrayBuffer();
+        if (buf.byteLength > 0 && !isLikelyHtmlPayload(buf)) {
+          onDownloadProgress?.(buf.byteLength, buf.byteLength);
+          return buf;
+        }
+      }
+    } catch {
+      // Bỏ qua lỗi bộ nhớ đệm trong worker
+    }
+  }
+
+  const candidates = [
+    fullUrl,
+    ...fallbackUrls.map((u) => (u.startsWith('/') ? resolveEngineUrl(u) : u)),
+  ];
+
+  let buf: ArrayBuffer | null = null;
+  let lastError = '';
+  for (const candidateUrl of candidates) {
+    try {
+      buf = await fetchValidatedBinary(candidateUrl, onDownloadProgress);
+      break;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  if (!buf) {
+    throw new Error(
+      `Không thể nạp tài nguyên giọng đọc (${localUrl}: ${lastError || 'tệp chưa tồn tại cục bộ và không tải được bản dự phòng'}).`
+    );
+  }
+
   if (typeof caches !== 'undefined' && buf.byteLength > 0) {
     try {
       const cache = await caches.open(cacheName);
       await cache.put(
-        localUrl,
+        fullUrl,
         new Response(buf.slice(0), {
           headers: {
             'Content-Type': contentType,
@@ -163,8 +322,20 @@ async function loadPhonemizerAssets(
         });
       }
       const [wasm, data] = await Promise.all([
-        loadBundledAsset(LOCAL_ENGINE_CACHE_NAME, '/tts-engine/piper_phonemize.wasm', 'application/wasm'),
-        loadBundledAsset(LOCAL_ENGINE_CACHE_NAME, '/tts-engine/piper_phonemize.data', 'application/octet-stream'),
+        loadBundledAsset(
+          LOCAL_ENGINE_CACHE_NAME,
+          '/tts-engine/piper_phonemize.wasm',
+          'application/wasm',
+          undefined,
+          PIPER_WASM_MIRRORS
+        ),
+        loadBundledAsset(
+          LOCAL_ENGINE_CACHE_NAME,
+          '/tts-engine/piper_phonemize.data',
+          'application/octet-stream',
+          undefined,
+          PIPER_DATA_MIRRORS
+        ),
       ]);
       return { wasm, data };
     })().catch((err) => {
@@ -175,7 +346,7 @@ async function loadPhonemizerAssets(
   return phonemizerAssetsPromise;
 }
 
-async function ensureModelLoaded(
+async function loadModelBundleDirect(
   modelId: OfflineModelId,
   requestId?: number
 ): Promise<LoadedModelBundle> {
@@ -186,7 +357,7 @@ async function ensureModelLoaded(
   if (inflight) return inflight;
 
   const loader = (async () => {
-    configureOrtOnce();
+    await ensureOrtConfigured();
     if (requestId !== undefined) {
       self.postMessage({
         type: 'progress',
@@ -199,8 +370,16 @@ async function ensureModelLoaded(
 
     const jsonUrl = `/tts-engine/voices/${modelId}.onnx.json`;
     const onnxUrl = `/tts-engine/voices/${modelId}.onnx`;
+    const hfRel = MODEL_HF_PATHS[modelId];
+    const hfBase = 'https://huggingface.co/diffusionstudio/piper-voices/resolve/main';
 
-    const jsonBuf = await loadBundledAsset(LOCAL_MODEL_CACHE_NAME, jsonUrl, 'application/json');
+    const jsonBuf = await loadBundledAsset(
+      LOCAL_MODEL_CACHE_NAME,
+      jsonUrl,
+      'application/json',
+      undefined,
+      [`/api/offline-tts/model/${modelId}/json`, `${hfBase}/${hfRel}.json`]
+    );
     const config = JSON.parse(new TextDecoder('utf-8').decode(jsonBuf)) as PiperVoiceConfig;
 
     const onnxBuf = await loadBundledAsset(
@@ -217,7 +396,8 @@ async function ensureModelLoaded(
           percent: Math.round(16 + ratio * 34),
           message: 'Đang chuẩn bị bộ tổng hợp giọng nói nội bộ...',
         });
-      }
+      },
+      [`/api/offline-tts/model/${modelId}/onnx`, `${hfBase}/${hfRel}`]
     );
 
     if (requestId !== undefined) {
@@ -230,12 +410,54 @@ async function ensureModelLoaded(
       });
     }
 
-    const session = await ort.InferenceSession.create(new Uint8Array(onnxBuf), {
-      executionProviders: ['wasm'],
-      graphOptimizationLevel: 'all',
-    });
+    const createSessionWithGpuFallback = async (
+      modelBytes: Uint8Array
+    ): Promise<{ session: ort.InferenceSession; provider: 'webgpu' | 'wasm' }> => {
+      const hasWebGpu =
+        activeGpuPreference !== 'cpu' && typeof navigator !== 'undefined' && 'gpu' in navigator;
+      if (hasWebGpu) {
+        try {
+          const gpuNav = navigator as Navigator & {
+            gpu?: { requestAdapter?: (opts?: { powerPreference?: string }) => Promise<unknown | null> };
+          };
+          const primaryPower =
+            activeGpuPreference === 'integrated' ? 'low-power' : 'high-performance';
+          const secondaryPower =
+            activeGpuPreference === 'integrated' ? 'high-performance' : 'low-power';
+          let adapter = await gpuNav.gpu?.requestAdapter?.({ powerPreference: primaryPower });
+          if (!adapter) {
+            adapter = await gpuNav.gpu?.requestAdapter?.({ powerPreference: secondaryPower });
+          }
+          if (!adapter) {
+            adapter = await gpuNav.gpu?.requestAdapter?.();
+          }
+          if (adapter) {
+            const gpuSession = await ort.InferenceSession.create(modelBytes, {
+              executionProviders: ['webgpu', 'wasm'],
+              graphOptimizationLevel: 'all',
+            });
+            return { session: gpuSession, provider: 'webgpu' };
+          }
+        } catch {
+          // WebGPU chưa hỗ trợ đầy đủ một số toán tử VITS trên thiết bị này -> chuyển mượt sang WASM SIMD
+        }
+      }
+      const wasmSession = await ort.InferenceSession.create(modelBytes, {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all',
+      });
+      return { session: wasmSession, provider: 'wasm' };
+    };
 
-    const bundle: LoadedModelBundle = { session, config };
+    const { session, provider } = await createSessionWithGpuFallback(new Uint8Array(onnxBuf));
+
+    const bundle: LoadedModelBundle = {
+      session,
+      config,
+      actualModelId: modelId,
+      executionProvider: provider,
+      onnxBuf,
+    };
     sessionCache.set(modelId, bundle);
     return bundle;
   })().finally(() => {
@@ -246,14 +468,50 @@ async function ensureModelLoaded(
   return loader;
 }
 
+async function ensureModelLoaded(
+  modelId: OfflineModelId,
+  requestId?: number
+): Promise<LoadedModelBundle> {
+  try {
+    return await loadModelBundleDirect(modelId, requestId);
+  } catch (err) {
+    // Nếu mô hình vais1000-medium chưa được đóng gói sẵn trong bản offline, tự động chuyển sang mô hình VIVOS tích hợp
+    if (modelId !== 'vi_VN-vivos-x_low') {
+      return await loadModelBundleDirect('vi_VN-vivos-x_low', requestId);
+    }
+    throw err;
+  }
+}
+
+function phonemesToModelIds(phonemes: string[], config: PiperVoiceConfig): number[] {
+  const map = config.phoneme_id_map;
+  if (!map) return [];
+  const bos = map['^']?.[0] ?? 1;
+  const eos = map['$']?.[0] ?? 2;
+  const pad = map['_']?.[0] ?? 0;
+
+  const ids: number[] = [bos, pad];
+  for (let i = 0; i < phonemes.length; i++) {
+    const mapped = map[phonemes[i]];
+    if (Array.isArray(mapped) && mapped.length > 0) {
+      for (const id of mapped) {
+        ids.push(id, pad);
+      }
+    }
+  }
+  ids.push(eos);
+  return ids;
+}
+
 async function phonemizeBatchCached(
   chunks: SynthChunkInput[],
-  espeakVoice: string,
+  config: PiperVoiceConfig,
   assets: { wasm: ArrayBuffer; data: ArrayBuffer }
 ): Promise<number[][]> {
-  const voiceKey = espeakVoice || 'vi';
+  const voiceKey = config.espeak?.voice || 'vi';
+  const symbolKey = `${voiceKey}|${config.num_symbols || 130}`;
   const resolved: Array<number[] | null> = chunks.map(
-    (c) => phonemeCache.get(`${voiceKey}|${c.text}`) ?? null
+    (c) => phonemeCache.get(`${symbolKey}|${c.text}`) ?? null
   );
 
   const missingIndices: number[] = [];
@@ -271,14 +529,16 @@ async function phonemizeBatchCached(
       wasmBinary: assets.wasm.slice(0),
       getPreloadedPackage: () => assets.data.slice(0),
       locateFile: (file: string) => {
-        if (file.endsWith('.wasm')) return '/tts-engine/piper_phonemize.wasm';
-        if (file.endsWith('.data')) return '/tts-engine/piper_phonemize.data';
+        if (file.endsWith('.wasm')) return resolveEngineUrl('/tts-engine/piper_phonemize.wasm');
+        if (file.endsWith('.data')) return resolveEngineUrl('/tts-engine/piper_phonemize.data');
         return file;
       },
       print: (line: string) => {
         try {
-          const parsed = JSON.parse(line) as { phoneme_ids?: number[] };
-          if (Array.isArray(parsed.phoneme_ids)) {
+          const parsed = JSON.parse(line) as { phonemes?: string[]; phoneme_ids?: number[] };
+          if (Array.isArray(parsed.phonemes) && parsed.phonemes.length > 0 && config.phoneme_id_map) {
+            freshResults.push(phonemesToModelIds(parsed.phonemes, config));
+          } else if (Array.isArray(parsed.phoneme_ids)) {
             freshResults.push(parsed.phoneme_ids);
           }
         } catch {
@@ -302,7 +562,7 @@ async function phonemizeBatchCached(
       const ids = freshResults[j] ?? [];
       resolved[idx] = ids;
       if (ids.length > 0) {
-        setLru(phonemeCache, `${voiceKey}|${chunks[idx].text}`, ids, MAX_PHONEME_CACHE);
+        setLru(phonemeCache, `${symbolKey}|${chunks[idx].text}`, ids, MAX_PHONEME_CACHE);
       }
     }
   }
@@ -388,7 +648,19 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
     return;
   }
 
+  if (msg.type === 'setGpuPreference') {
+    if (msg.gpuPreference && msg.gpuPreference !== activeGpuPreference) {
+      activeGpuPreference = msg.gpuPreference;
+      sessionCache.clear();
+    }
+    return;
+  }
+
   if (msg.type === 'warmup') {
+    if (msg.gpuPreference && msg.gpuPreference !== activeGpuPreference) {
+      activeGpuPreference = msg.gpuPreference;
+      sessionCache.clear();
+    }
     try {
       await Promise.all([loadPhonemizerAssets(), ensureModelLoaded(msg.modelId)]);
       self.postMessage({ type: 'warmed', modelId: msg.modelId });
@@ -408,10 +680,11 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
     cancelledRequests.delete(requestId);
 
     try {
-      const [assets, { session, config }] = await Promise.all([
+      const [assets, loadedBundle] = await Promise.all([
         loadPhonemizerAssets(requestId),
         ensureModelLoaded(modelId, requestId),
       ]);
+      const { config, actualModelId } = loadedBundle;
 
       if (cancelledRequests.has(requestId)) {
         self.postMessage({ type: 'cancelled', requestId });
@@ -428,7 +701,7 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
           : 'Đang phân tích thanh điệu & ngắt nghỉ tiếng Việt...',
       });
 
-      const phonemeBatches = await phonemizeBatchCached(chunks, config.espeak?.voice || 'vi', assets);
+      const phonemeBatches = await phonemizeBatchCached(chunks, config, assets);
       const sampleRate = config.audio?.sample_rate || 22050;
       const baseLength = msg.baseLengthScale || config.inference?.length_scale || 1.0;
       const effectiveLengthScale = Math.max(
@@ -446,7 +719,12 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
         0,
         (config.num_speakers || Object.keys(config.speaker_id_map || {}).length || 1) - 1
       );
-      const safeSpeakerId = Math.max(0, Math.min(msg.speakerId, maxSpeakerIdx));
+      // Nếu yêu cầu mô hình nữ đơn giọng (vais1000-medium) nhưng rơi về mô hình VIVOS đa giọng, chọn speaker nữ chuẩn (12)
+      const requestedSpeaker =
+        modelId !== actualModelId && modelId === 'vi_VN-vais1000-medium' && msg.speakerId === 0
+          ? 12
+          : msg.speakerId;
+      const safeSpeakerId = Math.max(0, Math.min(requestedSpeaker, maxSpeakerIdx));
 
       for (let i = 0; i < phonemeBatches.length; i++) {
         if (cancelledRequests.has(requestId)) {
@@ -454,8 +732,9 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
           return;
         }
 
-        const ids = phonemeBatches[i];
-        if (!ids || ids.length === 0) continue;
+        const rawIds = phonemeBatches[i];
+        if (!rawIds || rawIds.length === 0) continue;
+        const ids = sanitizePhonemeIds(rawIds, config);
 
         const pct = Math.round(60 + ((i + 0.25) / phonemeBatches.length) * 32);
         self.postMessage({
@@ -466,7 +745,7 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
           message: `Đang tạo giọng nói mượt mà (câu ${i + 1}/${phonemeBatches.length})...`,
         });
 
-        const pcmCacheKey = `${modelId}|${safeSpeakerId}|${effectiveLengthScale.toFixed(3)}|${chunks[i].text}`;
+        const pcmCacheKey = `${actualModelId}|${safeSpeakerId}|${effectiveLengthScale.toFixed(3)}|${chunks[i].text}`;
         let basePcm: Float32Array;
         const cached = rawPcmCache.get(pcmCacheKey);
         if (cached) {
@@ -486,7 +765,25 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
             feeds.sid = new ort.Tensor('int64', BigInt64Array.from([BigInt(safeSpeakerId)]), [1]);
           }
 
-          const outputs = await session.run(feeds);
+          let outputs: ort.InferenceSession.OnnxValueMapType;
+          try {
+            outputs = await loadedBundle.session.run(feeds);
+          } catch (runErr) {
+            if (loadedBundle.executionProvider === 'webgpu' && loadedBundle.onnxBuf) {
+              const wasmSession = await ort.InferenceSession.create(
+                new Uint8Array(loadedBundle.onnxBuf),
+                {
+                  executionProviders: ['wasm'],
+                  graphOptimizationLevel: 'all',
+                }
+              );
+              loadedBundle.session = wasmSession;
+              loadedBundle.executionProvider = 'wasm';
+              outputs = await wasmSession.run(feeds);
+            } else {
+              throw runErr;
+            }
+          }
           const outTensor = outputs.output ?? Object.values(outputs)[0];
           const rawFloat = outTensor.data as Float32Array;
           basePcm = trimAndSmoothChunkPcm(rawFloat, sampleRate);
@@ -519,7 +816,7 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
         type: 'done',
         requestId,
         sampleRate,
-        modelId,
+        modelId: actualModelId,
       });
     } catch (err) {
       self.postMessage({

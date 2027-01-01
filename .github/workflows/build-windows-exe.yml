@@ -22,6 +22,10 @@ jobs:
         shell: cmd
         run: npm.cmd install --legacy-peer-deps --no-audit --no-fund
 
+      - name: Chuan bi bo giong doc Offline (WASM + ONNX tieng Viet)
+        shell: cmd
+        run: node electron/ensure-tts-assets.cjs
+
       - name: Bien dich giao dien va bo giong doc Offline
         shell: cmd
         run: npm.cmd run build

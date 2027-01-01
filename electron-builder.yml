@@ -8,7 +8,10 @@ directories:
 files:
   - dist/**/*
   - electron/main.cjs
+  - electron/neural-tts.cjs
+  - electron/gpu-manager.cjs
   - electron/icon.ico
+  - local-gpu-engine/gpu_voice_server.py
   - package.json
   - "!node_modules/**/*"
 asar: false

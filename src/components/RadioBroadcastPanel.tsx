@@ -19,11 +19,17 @@ import {
   Waves,
 } from 'lucide-react';
 import { BroadcastAudioItem, RadioStation } from '../types';
+import {
+  startWasmHlsAacRadio,
+  supportsNativeHlsAac,
+  WasmHlsRadioController,
+} from '../utils/hlsAacWasmPlayer';
 
 interface RadioBroadcastPanelProps {
   broadcastQueue: BroadcastAudioItem[];
   onAddQueueItem: (item: BroadcastAudioItem) => void;
   onRemoveQueueItem: (id: string) => void;
+  onClearQueue?: () => void;
   stations: RadioStation[];
   onAddStation: (station: RadioStation) => void;
   onRemoveStation: (id: string) => void;
@@ -57,6 +63,7 @@ export function RadioBroadcastPanel({
   broadcastQueue,
   onAddQueueItem,
   onRemoveQueueItem,
+  onClearQueue,
   stations,
   onAddStation,
   onRemoveStation,
@@ -65,6 +72,7 @@ export function RadioBroadcastPanel({
 }: RadioBroadcastPanelProps) {
   const [subTab, setSubTab] = useState<'bulletin' | 'radio'>('bulletin');
   const [originFilter, setOriginFilter] = useState<QueueFilter>('all');
+  const [confirmClearQueue, setConfirmClearQueue] = useState(false);
 
   // Phần A: Phát tin đã làm
   const [activeTrackId, setActiveTrackId] = useState<string | null>(null);
@@ -79,14 +87,18 @@ export function RadioBroadcastPanel({
   // Phần B: Phát Radio Online
   const [selectedStationId, setSelectedStationId] = useState<string>(stations[0]?.id || 'vov1');
   const [isRadioPlaying, setIsRadioPlaying] = useState(false);
+  const [isRadioPaused, setIsRadioPaused] = useState(false);
+  const [isRadioConnecting, setIsRadioConnecting] = useState(false);
   const [radioStatus, setRadioStatus] = useState<string>('Sẵn sàng kết nối kênh phát thanh trực tuyến');
   const [radioError, setRadioError] = useState<string>('');
   const [radioVolume, setRadioVolume] = useState(90);
-  const [useProxyFallback, setUseProxyFallback] = useState(false);
+  const [useProxyFallback, setUseProxyFallback] = useState(true);
   const [newStationName, setNewStationName] = useState('');
   const [newStationUrl, setNewStationUrl] = useState('');
   const radioAudioRef = useRef<HTMLAudioElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const wasmRadioRef = useRef<WasmHlsRadioController | null>(null);
+  const radioSessionIdRef = useRef(0);
 
   const filteredQueue = useMemo(() => {
     if (originFilter === 'all') return broadcastQueue;
@@ -122,16 +134,25 @@ export function RadioBroadcastPanel({
   }, [deckVolume]);
 
   useEffect(() => {
+    const vol01 = Math.max(0, Math.min(1, radioVolume / 100));
     if (radioAudioRef.current) {
-      radioAudioRef.current.volume = Math.max(0, Math.min(1, radioVolume / 100));
+      radioAudioRef.current.volume = vol01;
+    }
+    if (wasmRadioRef.current) {
+      wasmRadioRef.current.setVolume(vol01);
     }
   }, [radioVolume]);
 
   useEffect(() => {
     return () => {
+      radioSessionIdRef.current++;
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
+      }
+      if (wasmRadioRef.current) {
+        wasmRadioRef.current.stop();
+        wasmRadioRef.current = null;
       }
     };
   }, []);
@@ -186,84 +207,259 @@ export function RadioBroadcastPanel({
     e.target.value = '';
   };
 
-  const stopRadioStream = () => {
+  const teardownRadioEngines = () => {
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
+    }
+    if (wasmRadioRef.current) {
+      wasmRadioRef.current.stop();
+      wasmRadioRef.current = null;
     }
     if (radioAudioRef.current) {
       radioAudioRef.current.pause();
       radioAudioRef.current.removeAttribute('src');
       radioAudioRef.current.load();
     }
+  };
+
+  const stopRadioStream = () => {
+    radioSessionIdRef.current++;
+    teardownRadioEngines();
     setIsRadioPlaying(false);
+    setIsRadioPaused(false);
+    setIsRadioConnecting(false);
     setRadioStatus('Đã dừng phát Radio Online');
   };
 
-  const startRadioStream = (station: RadioStation, viaProxy = useProxyFallback) => {
-    const audioEl = radioAudioRef.current;
-    if (!audioEl) return;
-
-    setRadioError('');
-    setRadioStatus(`Đang kết nối ${station.name}...`);
-
-    if (hlsRef.current) {
-      hlsRef.current.destroy();
-      hlsRef.current = null;
-    }
-
-    const streamUrl = viaProxy ? `/api/radio/proxy?url=${encodeURIComponent(station.streamUrl)}` : station.streamUrl;
-    const isHls = station.streamUrl.toLowerCase().includes('.m3u8');
-
-    if (isHls && Hls.isSupported()) {
-      const hls = new Hls({ enableWorker: true });
-      hlsRef.current = hls;
-      hls.loadSource(streamUrl);
-      hls.attachMedia(audioEl);
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        audioEl
-          .play()
-          .then(() => {
-            setIsRadioPlaying(true);
-            setRadioStatus(`Đang phát trực tiếp: ${station.name}`);
-          })
-          .catch(() => {
-            setRadioError('Trình duyệt chặn tự động phát. Vui lòng bấm Phát lại.');
-            setIsRadioPlaying(false);
-          });
-      });
-      hls.on(Hls.Events.ERROR, (_ev, data) => {
-        if (data.fatal) {
-          if (!viaProxy) {
-            startRadioStream(station, true);
-          } else {
-            setRadioError(
-              'Không thể tiếp sóng kênh này do luồng phát tạm gián đoạn hoặc bị chặn mạng. Bạn có thể thêm URL MP3/HLS khác.'
-            );
-            setIsRadioPlaying(false);
-            setRadioStatus('Kết nối luồng phát thất bại');
-          }
-        }
-      });
+  const handlePauseOrResumeRadio = async () => {
+    if (wasmRadioRef.current) {
+      if (isRadioPaused) {
+        await wasmRadioRef.current.resume();
+        setIsRadioPaused(false);
+        setIsRadioPlaying(true);
+        setRadioStatus(`Đang phát trực tiếp: ${activeStation?.name || ''}`);
+      } else {
+        await wasmRadioRef.current.pause();
+        setIsRadioPaused(true);
+        setIsRadioPlaying(false);
+        setRadioStatus(`Đang tạm dừng: ${activeStation?.name || ''}`);
+      }
       return;
     }
 
-    audioEl.src = streamUrl;
-    audioEl
-      .play()
-      .then(() => {
+    const audioEl = radioAudioRef.current;
+    if (!audioEl) return;
+    if (isRadioPaused) {
+      try {
+        await audioEl.play();
+        setIsRadioPaused(false);
         setIsRadioPlaying(true);
-        setRadioStatus(`Đang phát trực tiếp: ${station.name}`);
-      })
-      .catch(() => {
-        if (!viaProxy) {
-          startRadioStream(station, true);
+        setRadioStatus(`Đang phát trực tiếp: ${activeStation?.name || ''}`);
+      } catch {
+        if (activeStation) void startRadioStream(activeStation);
+      }
+    } else if (isRadioPlaying) {
+      audioEl.pause();
+      setIsRadioPaused(true);
+      setIsRadioPlaying(false);
+      setRadioStatus(`Đang tạm dừng: ${activeStation?.name || ''}`);
+    }
+  };
+
+  const startRadioStream = async (station: RadioStation, preferProxy = useProxyFallback) => {
+    const sessionId = ++radioSessionIdRef.current;
+    teardownRadioEngines();
+
+    setRadioError('');
+    setIsRadioPaused(false);
+    setIsRadioPlaying(false);
+    setIsRadioConnecting(true);
+    setRadioStatus(`Đang kết nối ${station.name}...`);
+
+    const candidateUrls = [station.streamUrl, ...(station.fallbackUrls || [])].filter(Boolean);
+    const vol01 = Math.max(0, Math.min(1, radioVolume / 100));
+    const isHttpsPage = typeof window !== 'undefined' && window.location.protocol === 'https:';
+    const isElectronApp = typeof navigator !== 'undefined' && /Electron/i.test(navigator.userAgent || '');
+    const nativeHlsAacOk = supportsNativeHlsAac();
+    let lastFailReason = '';
+
+    const tryCandidate = async (urlIdx: number, viaProxy: boolean, forceWasmHls: boolean): Promise<void> => {
+      if (radioSessionIdRef.current !== sessionId) return;
+      const rawUrl = candidateUrls[urlIdx];
+      if (!rawUrl) {
+        setIsRadioConnecting(false);
+        setIsRadioPlaying(false);
+        setRadioStatus('Kết nối luồng phát thất bại');
+        setRadioError(
+          `Không thể tiếp sóng kênh này${
+            lastFailReason ? ` (${lastFailReason})` : ''
+          }. Kiểm tra kết nối Internet của máy hoặc thử chuyển sang kênh FM Hà Nội (MP3) / đài khác.`
+        );
+        return;
+      }
+
+      const mustProxy = viaProxy || isElectronApp || (isHttpsPage && rawUrl.startsWith('http://'));
+      const effectiveUrl = mustProxy ? `/api/radio/proxy?url=${encodeURIComponent(rawUrl)}` : rawUrl;
+      const isHls = rawUrl.toLowerCase().includes('.m3u8');
+
+      let stepAdvanced = false;
+      const tryNextStep = (reason?: string) => {
+        if (stepAdvanced || radioSessionIdRef.current !== sessionId) return;
+        stepAdvanced = true;
+        if (reason) lastFailReason = reason;
+        teardownRadioEngines();
+        if (!mustProxy) {
+          void tryCandidate(urlIdx, true, forceWasmHls);
+        } else if (isHls && !forceWasmHls) {
+          // Rơi về bộ giải mã AAC WASM tích hợp (đặc biệt dành cho bản Windows .exe)
+          void tryCandidate(urlIdx, true, true);
         } else {
-          setRadioError('Không phát được luồng âm thanh từ URL này.');
-          setIsRadioPlaying(false);
-          setRadioStatus('Lỗi kết nối luồng');
+          void tryCandidate(urlIdx + 1, preferProxy, false);
         }
-      });
+      };
+
+      // 1. Luồng HLS (.m3u8) sử dụng WASM FAAD2 khi chạy trên Electron .exe hoặc trình duyệt thiếu codec AAC gốc
+      if (isHls && (forceWasmHls || !nativeHlsAacOk)) {
+        try {
+          const proxiedUrl = `/api/radio/proxy?url=${encodeURIComponent(rawUrl)}`;
+          const controller = await startWasmHlsAacRadio({
+            proxiedManifestUrl: proxiedUrl,
+            initialVolume01: vol01,
+            onPlaying: () => {
+              if (radioSessionIdRef.current !== sessionId) return;
+              setIsRadioConnecting(false);
+              setIsRadioPlaying(true);
+              setIsRadioPaused(false);
+              setRadioStatus(`Đang phát trực tiếp: ${station.name}`);
+            },
+            onStatus: (msg) => {
+              if (radioSessionIdRef.current !== sessionId) return;
+              setRadioStatus(msg);
+            },
+            onError: (msg) => {
+              if (radioSessionIdRef.current !== sessionId) return;
+              lastFailReason = msg;
+              void tryCandidate(urlIdx + 1, true, true);
+            },
+          });
+          if (radioSessionIdRef.current !== sessionId) {
+            controller.stop();
+            return;
+          }
+          wasmRadioRef.current = controller;
+        } catch (err) {
+          lastFailReason = err instanceof Error ? err.message : String(err);
+          void tryCandidate(urlIdx + 1, true, true);
+        }
+        return;
+      }
+
+      const audioEl = radioAudioRef.current;
+      if (!audioEl) {
+        setIsRadioConnecting(false);
+        return;
+      }
+      audioEl.volume = vol01;
+
+      // 2. Luồng HLS (.m3u8) phát gốc qua hls.js trên trình duyệt hỗ trợ AAC, có bộ giám sát tự chuyển sang WASM AAC nếu treo
+      if (isHls && Hls.isSupported()) {
+        let playingStarted = false;
+        const watchdog = window.setTimeout(() => {
+          if (!playingStarted && radioSessionIdRef.current === sessionId) {
+            tryNextStep('hết thời gian đệm luồng HLS');
+          }
+        }, 7000);
+
+        const hls = new Hls({
+          enableWorker: true,
+          lowLatencyMode: false,
+          manifestLoadingTimeOut: 9000,
+          fragLoadingTimeOut: 10000,
+        });
+        hlsRef.current = hls;
+
+        audioEl.onerror = () => {
+          window.clearTimeout(watchdog);
+          if (!playingStarted) tryNextStep('trình duyệt không giải mã được luồng HLS');
+        };
+        audioEl.onplaying = () => {
+          playingStarted = true;
+          window.clearTimeout(watchdog);
+          if (radioSessionIdRef.current !== sessionId) return;
+          setIsRadioConnecting(false);
+          setIsRadioPlaying(true);
+          setIsRadioPaused(false);
+          setRadioStatus(`Đang phát trực tiếp: ${station.name}`);
+        };
+
+        hls.loadSource(effectiveUrl);
+        hls.attachMedia(audioEl);
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          if (radioSessionIdRef.current !== sessionId) return;
+          audioEl.play().catch(() => {
+            window.clearTimeout(watchdog);
+            if (radioSessionIdRef.current !== sessionId) return;
+            tryNextStep('chuyển sang bộ giải mã AAC tích hợp');
+          });
+        });
+        hls.on(Hls.Events.ERROR, (_ev, data) => {
+          if (radioSessionIdRef.current !== sessionId) return;
+          const isCodecIssue =
+            data.details === Hls.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR ||
+            data.details === Hls.ErrorDetails.BUFFER_ADD_CODEC_ERROR ||
+            data.details === Hls.ErrorDetails.BUFFER_APPENDING_ERROR;
+          if (data.fatal || isCodecIssue) {
+            window.clearTimeout(watchdog);
+            tryNextStep(data.details);
+          }
+        });
+        return;
+      }
+
+      // 3. Luồng trực tiếp MP3 / Icecast / Safari Native HLS
+      let mp3Started = false;
+      const mp3Watchdog = window.setTimeout(() => {
+        if (!mp3Started && radioSessionIdRef.current === sessionId) {
+          tryNextStep('hết thời gian chờ kết nối luồng MP3');
+        }
+      }, 9000);
+
+      audioEl.onerror = () => {
+        window.clearTimeout(mp3Watchdog);
+        if (radioSessionIdRef.current !== sessionId) return;
+        tryNextStep('không mở được luồng MP3');
+      };
+      audioEl.onplaying = () => {
+        mp3Started = true;
+        window.clearTimeout(mp3Watchdog);
+        if (radioSessionIdRef.current !== sessionId) return;
+        setIsRadioConnecting(false);
+        setIsRadioPlaying(true);
+        setIsRadioPaused(false);
+        setRadioStatus(`Đang phát trực tiếp: ${station.name}`);
+      };
+      audioEl.src = effectiveUrl;
+      audioEl.load();
+      audioEl
+        .play()
+        .then(() => {
+          mp3Started = true;
+          window.clearTimeout(mp3Watchdog);
+          if (radioSessionIdRef.current !== sessionId) return;
+          setIsRadioConnecting(false);
+          setIsRadioPlaying(true);
+          setIsRadioPaused(false);
+          setRadioStatus(`Đang phát trực tiếp: ${station.name}`);
+        })
+        .catch(() => {
+          window.clearTimeout(mp3Watchdog);
+          if (radioSessionIdRef.current !== sessionId) return;
+          tryNextStep('không thể bắt đầu phát luồng trực tiếp');
+        });
+    };
+
+    await tryCandidate(0, preferProxy, isElectronApp);
   };
 
   const handleAddCustomStation = () => {
@@ -283,6 +479,9 @@ export function RadioBroadcastPanel({
 
   return (
     <div className="space-y-5">
+      {/* Thẻ audio tiếp sóng Radio đặt cố định ngoài subTab để chuyển tab không bị ngắt tiếng */}
+      <audio ref={radioAudioRef} playsInline className="hidden" />
+
       {/* Thanh chuyển chế độ Phát tin đã làm / Radio Online */}
       <div className="bg-white border border-[#E6E1D8] rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3">
         <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-[#F2EFE8] rounded-xl">
@@ -520,7 +719,7 @@ export function RadioBroadcastPanel({
                     Tự động đồng bộ từ Phòng thu, Giọng đọc Mục 01 và tệp tải từ máy tính.
                   </p>
                 </div>
-                <div>
+                <div className="flex flex-wrap items-center gap-2">
                   <input
                     ref={localFileInputRef}
                     type="file"
@@ -529,6 +728,35 @@ export function RadioBroadcastPanel({
                     onChange={handleUploadLocalAudio}
                     className="hidden"
                   />
+                  {broadcastQueue.length > 0 && onClearQueue && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!confirmClearQueue) {
+                          setConfirmClearQueue(true);
+                          window.setTimeout(() => setConfirmClearQueue(false), 4000);
+                          return;
+                        }
+                        if (deckAudioRef.current) {
+                          deckAudioRef.current.pause();
+                          deckAudioRef.current.currentTime = 0;
+                        }
+                        setIsBroadcasting(false);
+                        setDeckTime(0);
+                        setActiveTrackId(null);
+                        onClearQueue();
+                        setConfirmClearQueue(false);
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold cursor-pointer transition-colors whitespace-nowrap border ${
+                        confirmClearQueue
+                          ? 'bg-[#A61B24] border-[#A61B24] text-white'
+                          : 'bg-[#FDF4F4] border-[#E9C6C8] text-[#A61B24] hover:bg-[#A61B24] hover:text-white'
+                      }`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>{confirmClearQueue ? 'Bấm lần nữa để xóa hết' : 'Xóa tất cả'}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => localFileInputRef.current?.click()}
@@ -642,8 +870,8 @@ export function RadioBroadcastPanel({
                           </button>
                           <a
                             href={item.audioUrl}
-                            download={`${item.title.replace(/[^\w\s-]/g, '').replace(/\s+/g, '_') || 'ban_tin'}.wav`}
-                            title="Tải tệp âm thanh xuống máy"
+                            download={`${item.title.replace(/[^\w\s-]/g, '').replace(/\s+/g, '_') || 'ban_tin'}.mp3`}
+                            title="Tải tệp âm thanh MP3 xuống máy"
                             className="p-2 rounded-lg border border-[#DDD6CA] text-[#5C534D] hover:bg-[#F7F5F0] hover:text-[#1F1A17] transition-colors"
                           >
                             <Download className="w-4 h-4" />
@@ -680,24 +908,58 @@ export function RadioBroadcastPanel({
               </h2>
 
               <div className="rounded-2xl bg-[#16362E] border border-[#D4A44C]/45 text-white p-5 space-y-3.5">
-                <div className="text-xs font-semibold text-[#F5D67B]">
-                  {isRadioPlaying ? 'Đang tiếp sóng trực tuyến' : 'Chờ kết nối đài phát'}
+                <div className="flex items-center justify-between gap-2 text-xs font-semibold text-[#F5D67B]">
+                  <span>
+                    {isRadioConnecting
+                      ? 'Đang dò và kết nối luồng sóng...'
+                      : isRadioPlaying
+                      ? 'Đang tiếp sóng trực tuyến'
+                      : isRadioPaused
+                      ? 'Đang tạm dừng tiếp sóng'
+                      : 'Chờ kết nối đài phát'}
+                  </span>
+                  {activeStation?.formatTag && (
+                    <span className="px-2 py-0.5 rounded bg-white/12 text-[10px] font-bold tracking-wide text-[#CCE6DD]">
+                      {activeStation.formatTag}
+                    </span>
+                  )}
                 </div>
                 <div className="text-base font-bold truncate">{activeStation?.name || 'Chọn kênh phát thanh'}</div>
                 <div className="text-xs text-[#CCE6DD] truncate">{radioStatus}</div>
 
-                <audio ref={radioAudioRef} crossOrigin="anonymous" />
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {isRadioPlaying || isRadioPaused ? (
+                    <button
+                      type="button"
+                      onClick={() => void handlePauseOrResumeRadio()}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-[#F5D67B] hover:bg-[#FCE59A] text-[#1A2E28] text-xs font-bold cursor-pointer transition-colors"
+                    >
+                      {isRadioPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                      <span>{isRadioPaused ? 'Tiếp tục nghe' : 'Tạm dừng'}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={!activeStation || isRadioConnecting}
+                      onClick={() => activeStation && void startRadioStream(activeStation)}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-[#F5D67B] hover:bg-[#FCE59A] text-[#1A2E28] text-xs font-bold cursor-pointer transition-colors disabled:opacity-60"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      <span>{isRadioConnecting ? 'Đang kết nối...' : 'Bắt đầu nghe Radio'}</span>
+                    </button>
+                  )}
 
-                <div className="flex items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    disabled={!activeStation}
-                    onClick={() => activeStation && startRadioStream(activeStation)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-[#F5D67B] hover:bg-[#FCE59A] text-[#1A2E28] text-xs font-bold cursor-pointer transition-colors"
-                  >
-                    <Play className="w-3.5 h-3.5" />
-                    <span>{isRadioPlaying ? 'Kết nối lại' : 'Bắt đầu nghe Radio'}</span>
-                  </button>
+                  {(isRadioPlaying || isRadioPaused) && activeStation && (
+                    <button
+                      type="button"
+                      onClick={() => void startRadioStream(activeStation)}
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-white/12 text-white text-xs font-semibold hover:bg-white/20 cursor-pointer transition-colors"
+                    >
+                      <Radio className="w-3.5 h-3.5" />
+                      <span>Kết nối lại</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={stopRadioStream}
@@ -769,7 +1031,7 @@ export function RadioBroadcastPanel({
                           type="button"
                           onClick={() => {
                             setSelectedStationId(st.id);
-                            startRadioStream(st);
+                            void startRadioStream(st);
                           }}
                           className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#116B55] text-white text-xs font-bold hover:bg-[#0D5241] cursor-pointer transition-colors"
                         >

@@ -327,6 +327,8 @@ export interface RadioStation {
   name: string;
   description: string;
   streamUrl: string;
+  fallbackUrls?: string[];
+  formatTag?: 'HLS' | 'MP3';
   isCustom?: boolean;
 }
 
@@ -354,40 +356,77 @@ export const LENGTH_MODES = [
 ] as const;
 
 export const TTS_VOICES = [
+  // 5 Giọng Nữ miễn phí (Bắc · Trung · Nam)
   {
     id: 'vi_vais_female',
-    label: 'Ngọc Hà — Giọng Nữ chuẩn phát thanh, mượt mà',
-    modelId: 'vi_VN-vais1000-medium',
-    sizeLabel: 'Tích hợp sẵn · Chuẩn phát thanh',
+    label: 'Mai Anh — Nữ Miền Bắc (Thời sự chuẩn VTV/VOV)',
+    modelId: 'vi_VN-vivos-x_low',
+    sizeLabel: 'Nữ Miền Bắc · Chuẩn phát thanh',
     gender: 'Nữ' as const,
   },
   {
-    id: 'vi_vivos_male_clear',
-    label: 'Minh Quân — Giọng Nam rõ ràng, dứt khoát (Tin thời sự)',
+    id: 'vi_vieneu_ngochuyen',
+    label: 'Ngọc Huyền — Nữ Miền Bắc (Dịu dàng, truyền cảm)',
     modelId: 'vi_VN-vivos-x_low',
-    sizeLabel: 'Tích hợp sẵn · Tốc độ cao',
+    sizeLabel: 'Nữ Miền Bắc · Dịu dàng, kể chuyện',
+    gender: 'Nữ' as const,
+  },
+  {
+    id: 'vi_viettel_maingoc',
+    label: 'Mai Ngọc — Nữ Miền Trung (Ấm áp, mộc mạc)',
+    modelId: 'vi_VN-vivos-x_low',
+    sizeLabel: 'Nữ Miền Trung · Ấm áp, rõ chữ',
+    gender: 'Nữ' as const,
+  },
+  {
+    id: 'vi_vieneu_ngoctran',
+    label: 'Ngọc Trân — Nữ Miền Nam (Ngọt ngào, nhẹ nhàng)',
+    modelId: 'vi_VN-vivos-x_low',
+    sizeLabel: 'Nữ Miền Nam · Ngọt ngào, gần gũi',
+    gender: 'Nữ' as const,
+  },
+  {
+    id: 'vi_vieneu_thuydung',
+    label: 'Thùy Dung — Nữ Trẻ trung (Tươi sáng, đọc tin nhanh)',
+    modelId: 'vi_VN-vivos-x_low',
+    sizeLabel: 'Nữ Miền Nam · Năng động, sáng rõ',
+    gender: 'Nữ' as const,
+  },
+  // 5 Giọng Nam miễn phí (Bắc · Trung · Nam)
+  {
+    id: 'vi_vivos_male_clear',
+    label: 'Hải Đăng — Nam Miền Bắc (Thời sự bản lĩnh, rõ nét)',
+    modelId: 'vi_VN-vivos-x_low',
+    sizeLabel: 'Nam Miền Bắc · Thời sự chuẩn',
+    gender: 'Nam' as const,
+  },
+  {
+    id: 'vi_vieneu_thienminh',
+    label: 'Thiện Minh — Nam Trầm ấm (Chính luận, chuyên mục)',
+    modelId: 'vi_VN-vivos-x_low',
+    sizeLabel: 'Nam Trầm ấm · Chính luận sâu lắng',
+    gender: 'Nam' as const,
+  },
+  {
+    id: 'vi_vieneu_quangson',
+    label: 'Quang Sơn — Nam Miền Trung (Đĩnh đạc, trang trọng)',
+    modelId: 'vi_VN-vivos-x_low',
+    sizeLabel: 'Nam Miền Trung · Trang trọng',
     gender: 'Nam' as const,
   },
   {
     id: 'vi_vivos_male_deep',
-    label: 'Quốc Bảo — Giọng Nam trầm ấm, nghiêm trang (Tin chính luận)',
+    label: 'Minh Quân — Nam Miền Nam (Gần gũi, phóng sự)',
     modelId: 'vi_VN-vivos-x_low',
-    sizeLabel: 'Tích hợp sẵn · Tốc độ cao',
+    sizeLabel: 'Nam Miền Nam · Phóng sự tự nhiên',
     gender: 'Nam' as const,
   },
   {
-    id: 'vi_vivos_female_fast',
-    label: 'Lan Anh — Giọng Nữ sáng rõ, linh hoạt (Điểm tin nhanh)',
+    id: 'vi_vivos_male_command',
+    label: 'Quốc Việt — Nam Hùng tráng (Tuyên truyền, tin nhanh)',
     modelId: 'vi_VN-vivos-x_low',
-    sizeLabel: 'Tích hợp sẵn · Tốc độ cao',
-    gender: 'Nữ' as const,
-  },
-  {
-    id: 'vi_25h_female',
-    label: 'Thu Trang — Giọng Nữ ấm áp, truyền cảm (Chuyên mục)',
-    modelId: 'vi_VN-vivos-x_low',
-    sizeLabel: 'Tích hợp sẵn · Truyền cảm',
-    gender: 'Nữ' as const,
+    sizeLabel: 'Nam Miền Bắc · Khí thế, rõ nhịp',
+    gender: 'Nam' as const,
   },
 ] as const;
 
@@ -404,6 +443,9 @@ export interface ClonedVoiceProfile {
   sampleText: string;
   sampleAudioDataUrl?: string;
   sampleDurationSec?: number;
+  referenceAudioBase64?: string;
+  referenceAudioMime?: string;
+  referenceDurationSec?: number;
   createdAt: string;
   detectedPitchHz?: number;
   cloneSpeakerId?: number;
@@ -511,23 +553,45 @@ export const DEFAULT_RADIO_STATIONS: RadioStation[] = [
     name: 'VOV1 — Đài Tiếng nói Việt Nam (Thời sự)',
     description: 'Kênh Thời sự - Chính trị Tổng hợp Quốc gia',
     streamUrl: 'https://str.vov.gov.vn/vovlive/vov1vov5Vietnamese.sdp_aac/playlist.m3u8',
+    fallbackUrls: ['https://audio-lss.vov.vn/live/vov1.m3u8'],
+    formatTag: 'HLS',
   },
   {
     id: 'vov2',
     name: 'VOV2 — Văn hóa - Đời sống - Khoa giáo',
     description: 'Kênh Thông tin Văn hóa, Giáo dục & Truyền thống',
     streamUrl: 'https://str.vov.gov.vn/vovlive/vov2.sdp_aac/playlist.m3u8',
+    fallbackUrls: ['https://audio-lss.vov.vn/live/vov2.m3u8'],
+    formatTag: 'HLS',
   },
   {
     id: 'vov3',
     name: 'VOV3 — Âm nhạc - Giải trí',
     description: 'Kênh Âm nhạc, Ca khúc cách mạng & Giải trí',
     streamUrl: 'https://str.vov.gov.vn/vovlive/vov3.sdp_aac/playlist.m3u8',
+    fallbackUrls: ['https://audio-lss.vov.vn/live/vov3.m3u8'],
+    formatTag: 'HLS',
   },
   {
     id: 'vov-gt',
     name: 'VOV Giao thông Hà Nội',
     description: 'Kênh Thời sự Đô thị & Giao thông trực tuyến',
-    streamUrl: 'https://str.vov.gov.vn/vovlive/vovgtHN.sdp_aac/playlist.m3u8',
+    streamUrl: 'https://play.vovgiaothong.vn/live/gthn/playlist.m3u8',
+    fallbackUrls: ['https://str.vov.gov.vn/vovlive/vovGTHN.sdp_aac/playlist.m3u8'],
+    formatTag: 'HLS',
+  },
+  {
+    id: 'hanoi-fm90',
+    name: 'Đài PT-TH Hà Nội — FM 90 MHz (Tin tức)',
+    description: 'Kênh Tin tức & Giao thông Hà Nội (MP3 tốc độ cao)',
+    streamUrl: 'http://14.162.146.90:8000/HANOI90',
+    formatTag: 'MP3',
+  },
+  {
+    id: 'hanoi-fm96',
+    name: 'Đài PT-TH Hà Nội — FM 96 MHz (Văn hóa)',
+    description: 'Kênh Âm nhạc, Đời sống & Giải trí Hà Nội (MP3)',
+    streamUrl: 'http://222.252.21.96:8000/HANOI96',
+    formatTag: 'MP3',
   },
 ];

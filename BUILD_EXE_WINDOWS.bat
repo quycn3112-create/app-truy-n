@@ -41,7 +41,14 @@ if "%NEED_INSTALL%"=="1" (
 )
 
 echo.
-echo [2/3] Dang bien dich giao dien va bo giong doc Offline...
+echo [2/3] Dang kiem tra bo giong doc Offline va bien dich giao dien...
+call node electron/ensure-tts-assets.cjs
+if errorlevel 1 (
+    echo.
+    echo [LOI] Khong chuan bi duoc tep giong doc Offline. Kiem tra ket noi mang va thu lai.
+    pause
+    exit /b 1
+)
 call npm.cmd run build
 if errorlevel 1 (
     echo.
