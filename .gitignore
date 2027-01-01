@@ -12,4 +12,5 @@ local-gpu-engine/runtime_core/
 local-gpu-engine/.ref_cache/
 local-gpu-engine/.gpu_backend_mode
 local-gpu-engine/.gpu_installed_mode
-
+local-gpu-engine/.gpu_auto_enabled
+local-gpu-engine/.gpu_mode_pref

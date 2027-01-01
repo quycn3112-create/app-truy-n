@@ -57,6 +57,16 @@ const JS_DAY_TO_CODE: Record<number, ScheduleDayCode> = {
   6: 'T7',
 };
 
+const DAY_CODE_TO_FULL_LABEL: Record<ScheduleDayCode, string> = {
+  T2: 'Thứ 2',
+  T3: 'Thứ 3',
+  T4: 'Thứ 4',
+  T5: 'Thứ 5',
+  T6: 'Thứ 6',
+  T7: 'Thứ 7',
+  CN: 'Chủ nhật',
+};
+
 const ALL_DAYS: ScheduleDayCode[] = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
 const WEEKDAYS: ScheduleDayCode[] = ['T2', 'T3', 'T4', 'T5', 'T6'];
 const WEEKEND: ScheduleDayCode[] = ['T7', 'CN'];
@@ -68,21 +78,98 @@ function toLocalIsoDate(d: Date): string {
   return `${y}-${m}-${day}`;
 }
 
+function toMonthKey(year: number, monthIndex0: number): string {
+  return `${year}-${String(monthIndex0 + 1).padStart(2, '0')}`;
+}
+
+function formatMonthKeyVi(monthKey: string): string {
+  const [y, m] = monthKey.split('-');
+  if (!y || !m) return monthKey;
+  return `Tháng ${m}/${y}`;
+}
+
+function formatDayMonth(d: Date): string {
+  return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
 function formatViDateFromIso(iso: string): string {
   const parts = iso.split('-');
   if (parts.length !== 3) return iso;
   return `${parts[2]}/${parts[1]}/${parts[0]}`;
 }
 
+/** Tính số tuần trong tháng (bắt đầu từ Thứ 2: Tuần 1, Tuần 2, Tuần 3, Tuần 4, Tuần 5...) */
+function getWeekOfMonthMon(date: Date): number {
+  const firstOfMonth = new Date(date.getFullYear(), date.getMonth(), 1);
+  const firstMonOffset = (firstOfMonth.getDay() + 6) % 7; // Mon=0..Sun=6
+  return Math.floor((firstMonOffset + date.getDate() - 1) / 7) + 1;
+}
+
+interface MonthWeekInfo {
+  weekNumber: number;
+  rangeLabel: string;
+  firstInMonthIso: string;
+  days: Array<{
+    date: Date;
+    iso: string;
+    code: ScheduleDayCode;
+    inCurrentMonth: boolean;
+  }>;
+}
+
+function buildWeeksForMonth(year: number, monthIndex0: number): MonthWeekInfo[] {
+  const firstOfMonth = new Date(year, monthIndex0, 1);
+  const lastOfMonth = new Date(year, monthIndex0 + 1, 0);
+  const startOffset = (firstOfMonth.getDay() + 6) % 7; // Mon=0..Sun=6
+  const totalSpan = startOffset + lastOfMonth.getDate();
+  const weekCount = Math.ceil(totalSpan / 7);
+  const gridStart = new Date(year, monthIndex0, 1 - startOffset);
+
+  const weeks: MonthWeekInfo[] = [];
+  for (let w = 0; w < weekCount; w++) {
+    const days: MonthWeekInfo['days'] = [];
+    for (let dIdx = 0; dIdx < 7; dIdx++) {
+      const d = new Date(gridStart);
+      d.setDate(gridStart.getDate() + w * 7 + dIdx);
+      days.push({
+        date: d,
+        iso: toLocalIsoDate(d),
+        code: JS_DAY_TO_CODE[d.getDay()],
+        inCurrentMonth: d.getMonth() === monthIndex0,
+      });
+    }
+    const inMonthDays = days.filter((x) => x.inCurrentMonth);
+    const firstInMonth = inMonthDays[0]?.date || days[0].date;
+    const lastInMonth = inMonthDays[inMonthDays.length - 1]?.date || days[6].date;
+    weeks.push({
+      weekNumber: w + 1,
+      rangeLabel: `${formatDayMonth(firstInMonth)} – ${formatDayMonth(lastInMonth)}`,
+      firstInMonthIso: toLocalIsoDate(firstInMonth),
+      days,
+    });
+  }
+  return weeks;
+}
+
+function formatDaysLabel(days: ScheduleDayCode[]): string {
+  if (days.length === 7) return 'Cả tuần';
+  if (days.length === 5 && WEEKDAYS.every((d) => days.includes(d))) return 'Thứ 2 – Thứ 6';
+  if (days.length === 2 && WEEKEND.every((d) => days.includes(d))) return 'Thứ 7 & CN';
+  return days.join(', ');
+}
+
 function formatDaysSummary(item: BroadcastScheduleItem): string {
   if (item.specificDate) {
     return `Ngày ${formatViDateFromIso(item.specificDate)}`;
   }
+  if (item.targetMonth && item.targetWeekOfMonth) {
+    return `Tuần ${item.targetWeekOfMonth} · ${formatMonthKeyVi(item.targetMonth)} (${formatDaysLabel(item.days)})`;
+  }
   const days = item.days;
   if (days.length === 7) return 'Hàng ngày';
-  if (days.length === 5 && WEEKDAYS.every((d) => days.includes(d))) return 'Thứ 2 – Thứ 6';
-  if (days.length === 2 && WEEKEND.every((d) => days.includes(d))) return 'Thứ 7 & Chủ nhật';
-  return days.join(', ');
+  if (days.length === 5 && WEEKDAYS.every((d) => days.includes(d))) return 'Thứ 2 – Thứ 6 (Hàng tuần)';
+  if (days.length === 2 && WEEKEND.every((d) => days.includes(d))) return 'Thứ 7 & CN (Hàng tuần)';
+  return `${days.join(', ')} (Hàng tuần)`;
 }
 
 function parseTimeToMinutes(hhmm: string): number {
@@ -98,6 +185,14 @@ function matchesDate(item: BroadcastScheduleItem, date: Date): boolean {
     return item.specificDate === iso;
   }
   const code = JS_DAY_TO_CODE[date.getDay()];
+  if (item.targetMonth && item.targetWeekOfMonth) {
+    const dateMonth = toMonthKey(date.getFullYear(), date.getMonth());
+    return (
+      dateMonth === item.targetMonth &&
+      getWeekOfMonthMon(date) === item.targetWeekOfMonth &&
+      item.days.includes(code)
+    );
+  }
   return item.days.includes(code);
 }
 
@@ -115,12 +210,12 @@ function getNextOccurrence(item: BroadcastScheduleItem, now: Date): Date | null 
   }
 
   if (item.days.length === 0) return null;
-  for (let offset = 0; offset <= 7; offset++) {
+  const maxOffset = item.targetMonth && item.targetWeekOfMonth ? 90 : 7;
+  for (let offset = 0; offset <= maxOffset; offset++) {
     const candidate = new Date(now);
     candidate.setDate(now.getDate() + offset);
     candidate.setHours(targetH, targetM, 0, 0);
-    const code = JS_DAY_TO_CODE[candidate.getDay()];
-    if (item.days.includes(code) && candidate.getTime() > now.getTime()) {
+    if (candidate.getTime() > now.getTime() && matchesDate(item, candidate)) {
       return candidate;
     }
   }
@@ -152,9 +247,11 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
   onTestReminder,
 }) => {
   const [now, setNow] = useState<Date>(() => new Date());
-  const [viewMode, setViewMode] = useState<'month' | 'week' | 'list'>('month');
+  // Mặc định hiển thị Lịch phát tin theo từng tuần trong tháng
+  const [viewMode, setViewMode] = useState<'month_weeks' | 'month' | 'list'>('month_weeks');
   const [calendarYear, setCalendarYear] = useState<number>(() => new Date().getFullYear());
   const [calendarMonth, setCalendarMonth] = useState<number>(() => new Date().getMonth());
+  const [selectedWeek, setSelectedWeek] = useState<number>(() => getWeekOfMonthMon(new Date()));
   const [selectedIsoDate, setSelectedIsoDate] = useState<string>(() => toLocalIsoDate(new Date()));
 
   const [dayFilter, setDayFilter] = useState<'ALL' | ScheduleDayCode>('ALL');
@@ -168,7 +265,11 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
   // Form states
   const [formTitle, setFormTitle] = useState('');
   const [formTime, setFormTime] = useState('06:00');
-  const [formRepeatMode, setFormRepeatMode] = useState<'weekly' | 'date'>('weekly');
+  const [formRepeatMode, setFormRepeatMode] = useState<'month_week' | 'weekly' | 'date'>('month_week');
+  const [formTargetMonth, setFormTargetMonth] = useState<string>(() =>
+    toMonthKey(new Date().getFullYear(), new Date().getMonth())
+  );
+  const [formTargetWeek, setFormTargetWeek] = useState<number>(() => getWeekOfMonthMon(new Date()));
   const [formSpecificDate, setFormSpecificDate] = useState<string>(() => toLocalIsoDate(new Date()));
   const [formDays, setFormDays] = useState<ScheduleDayCode[]>(ALL_DAYS);
   const [formRemindBefore, setFormRemindBefore] = useState<number>(5);
@@ -180,6 +281,17 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
   const [formNote, setFormNote] = useState('');
   const [formError, setFormError] = useState('');
 
+  // Thêm nhanh nội dung cho tuần đang chọn: Thứ mấy · Mấy giờ · Phát nội dung gì
+  const [quickDayCode, setQuickDayCode] = useState<ScheduleDayCode | 'ALL_WEEK'>(() => JS_DAY_TO_CODE[new Date().getDay()]);
+  const [quickTime, setQuickTime] = useState('06:30');
+  const [quickContent, setQuickContent] = useState('');
+  const [quickError, setQuickError] = useState('');
+
+  // Thêm nội dung trực tiếp trên từng dòng Thứ trong tuần
+  const [inlineAddIso, setInlineAddIso] = useState<string | null>(null);
+  const [inlineAddTime, setInlineAddTime] = useState('06:30');
+  const [inlineAddContent, setInlineAddContent] = useState('');
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -189,6 +301,9 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
 
   const todayIso = toLocalIsoDate(now);
   const todayCode = JS_DAY_TO_CODE[now.getDay()];
+  const currentMonthKey = toMonthKey(calendarYear, calendarMonth);
+  const todayMonthKey = toMonthKey(now.getFullYear(), now.getMonth());
+  const todayWeekOfMonth = getWeekOfMonthMon(now);
 
   const nextScheduleInfo = useMemo(() => {
     let best: { item: BroadcastScheduleItem; at: Date } | null = null;
@@ -201,56 +316,134 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
     return best;
   }, [schedules, now]);
 
-  // Tính lưới lịch theo tháng (bắt đầu từ Thứ 2)
-  const monthGridDays = useMemo(() => {
-    const firstOfMonth = new Date(calendarYear, calendarMonth, 1);
-    const startOffset = (firstOfMonth.getDay() + 6) % 7; // Mon=0..Sun=6
-    const gridStart = new Date(calendarYear, calendarMonth, 1 - startOffset);
-    const cells: Array<{
-      date: Date;
-      iso: string;
-      inCurrentMonth: boolean;
-      dayCode: ScheduleDayCode;
-      items: BroadcastScheduleItem[];
-    }> = [];
-
-    for (let i = 0; i < 42; i++) {
-      const d = new Date(gridStart);
-      d.setDate(gridStart.getDate() + i);
-      const iso = toLocalIsoDate(d);
-      const items = schedules
-        .filter((s) => s.enabled && matchesDate(s, d))
-        .sort((a, b) => parseTimeToMinutes(a.time) - parseTimeToMinutes(b.time));
-      cells.push({
-        date: d,
-        iso,
-        inCurrentMonth: d.getMonth() === calendarMonth,
-        dayCode: JS_DAY_TO_CODE[d.getDay()],
-        items,
+  // Danh sách các tuần trong tháng đang xem (Tuần 1, Tuần 2, Tuần 3, Tuần 4, Tuần 5...)
+  const monthWeeksWithSchedules = useMemo(() => {
+    const baseWeeks = buildWeeksForMonth(calendarYear, calendarMonth);
+    return baseWeeks.map((week) => {
+      let activeSlotsCount = 0;
+      const daysWithItems = week.days.map((d) => {
+        const items = schedules
+          .filter((s) => matchesDate(s, d.date))
+          .sort((a, b) => parseTimeToMinutes(a.time) - parseTimeToMinutes(b.time));
+        if (d.inCurrentMonth) {
+          activeSlotsCount += items.filter((i) => i.enabled).length;
+        }
+        return { ...d, items };
       });
-    }
-    return cells;
+      return {
+        ...week,
+        days: daysWithItems,
+        activeSlotsCount,
+      };
+    });
   }, [calendarYear, calendarMonth, schedules]);
 
-  // Tính 7 ngày của tuần chứa ngày đang chọn
-  const currentWeekDays = useMemo(() => {
-    const [y, m, day] = selectedIsoDate.split('-').map(Number);
-    const base = y && m && day ? new Date(y, m - 1, day) : new Date();
-    const mondayOffset = (base.getDay() + 6) % 7;
-    const monday = new Date(base);
-    monday.setDate(base.getDate() - mondayOffset);
+  // Các tuần cho tháng được chọn trong form tạo lịch
+  const formMonthWeeks = useMemo(() => {
+    const [yStr, mStr] = formTargetMonth.split('-');
+    const y = Number(yStr) || calendarYear;
+    const mIdx = (Number(mStr) || calendarMonth + 1) - 1;
+    return buildWeeksForMonth(y, mIdx);
+  }, [formTargetMonth, calendarYear, calendarMonth]);
 
-    return Array.from({ length: 7 }, (_, i) => {
-      const d = new Date(monday);
-      d.setDate(monday.getDate() + i);
-      const iso = toLocalIsoDate(d);
-      const code = JS_DAY_TO_CODE[d.getDay()];
-      const items = schedules
-        .filter((s) => matchesDate(s, d))
-        .sort((a, b) => parseTimeToMinutes(a.time) - parseTimeToMinutes(b.time));
-      return { date: d, iso, code, items };
-    });
-  }, [selectedIsoDate, schedules]);
+  const activeWeekObj = useMemo(() => {
+    return (
+      monthWeeksWithSchedules.find((w) => w.weekNumber === selectedWeek) ||
+      monthWeeksWithSchedules[0]
+    );
+  }, [monthWeeksWithSchedules, selectedWeek]);
+
+  // Đảm bảo selectedWeek và quickDayCode luôn hợp lệ khi chuyển tuần / chuyển tháng
+  useEffect(() => {
+    if (selectedWeek > monthWeeksWithSchedules.length) {
+      setSelectedWeek(monthWeeksWithSchedules.length || 1);
+    }
+  }, [monthWeeksWithSchedules.length, selectedWeek]);
+
+  useEffect(() => {
+    if (!activeWeekObj || quickDayCode === 'ALL_WEEK') return;
+    const hasDay = activeWeekObj.days.some((d) => d.code === quickDayCode && d.inCurrentMonth);
+    if (!hasDay) {
+      const firstValid = activeWeekObj.days.find((d) => d.inCurrentMonth);
+      if (firstValid) setQuickDayCode(firstValid.code);
+    }
+  }, [activeWeekObj, quickDayCode]);
+
+  const handleQuickAddContent = () => {
+    const content = quickContent.trim();
+    if (!content) {
+      setQuickError('Vui lòng nhập nội dung cần phát.');
+      return;
+    }
+    if (!activeWeekObj) return;
+
+    if (quickDayCode === 'ALL_WEEK') {
+      const created: BroadcastScheduleItem = {
+        id: `sched-${Date.now()}`,
+        title: content,
+        time: quickTime || '06:30',
+        days: ALL_DAYS,
+        targetMonth: currentMonthKey,
+        targetWeekOfMonth: activeWeekObj.weekNumber,
+        remindBeforeMin: 5,
+        sourceType: 'bulletin',
+        sourceLabel: content,
+        durationMin: 15,
+        note: '',
+        enabled: true,
+      };
+      onSchedulesChange((prev) => [...prev, created]);
+    } else {
+      const matchedDay = activeWeekObj.days.find(
+        (d) => d.code === quickDayCode && d.inCurrentMonth
+      );
+      const created: BroadcastScheduleItem = {
+        id: `sched-${Date.now()}`,
+        title: content,
+        time: quickTime || '06:30',
+        days: matchedDay ? [] : [quickDayCode],
+        specificDate: matchedDay ? matchedDay.iso : undefined,
+        targetMonth: matchedDay ? undefined : currentMonthKey,
+        targetWeekOfMonth: matchedDay ? undefined : activeWeekObj.weekNumber,
+        remindBeforeMin: 5,
+        sourceType: 'bulletin',
+        sourceLabel: content,
+        durationMin: 15,
+        note: '',
+        enabled: true,
+      };
+      onSchedulesChange((prev) => [...prev, created]);
+    }
+
+    setQuickContent('');
+    setQuickError('');
+  };
+
+  const handleSaveInlineDayContent = (isoDate: string) => {
+    const content = inlineAddContent.trim();
+    if (!content) return;
+    const created: BroadcastScheduleItem = {
+      id: `sched-${Date.now()}`,
+      title: content,
+      time: inlineAddTime || '06:30',
+      days: [],
+      specificDate: isoDate,
+      remindBeforeMin: 5,
+      sourceType: 'bulletin',
+      sourceLabel: content,
+      durationMin: 15,
+      note: '',
+      enabled: true,
+    };
+    onSchedulesChange((prev) => [...prev, created]);
+    setInlineAddIso(null);
+    setInlineAddContent('');
+  };
+
+  // Lưới lịch tổng theo tháng (bắt đầu từ Thứ 2)
+  const monthGridDays = useMemo(() => {
+    return monthWeeksWithSchedules.flatMap((w) => w.days);
+  }, [monthWeeksWithSchedules]);
 
   const selectedDateSchedules = useMemo(() => {
     const [y, m, d] = selectedIsoDate.split('-').map(Number);
@@ -271,7 +464,8 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
           s.title.toLowerCase().includes(q) ||
           s.sourceLabel.toLowerCase().includes(q) ||
           s.note.toLowerCase().includes(q) ||
-          (s.specificDate || '').includes(q);
+          (s.specificDate || '').includes(q) ||
+          (s.targetMonth || '').includes(q);
         return matchDay && matchSearch;
       })
       .sort((a, b) => parseTimeToMinutes(a.time) - parseTimeToMinutes(b.time));
@@ -280,12 +474,22 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
   const activeCount = schedules.filter((s) => s.enabled).length;
   const todayCount = schedules.filter((s) => s.enabled && matchesDate(s, now)).length;
 
-  const resetForm = (presetDate?: string) => {
+  const resetForm = (opts?: { presetDate?: string; presetMonth?: string; presetWeek?: number }) => {
     setEditingId(null);
     setFormTitle('');
     setFormTime('06:00');
-    setFormRepeatMode(presetDate ? 'date' : 'weekly');
-    setFormSpecificDate(presetDate || selectedIsoDate || todayIso);
+    if (opts?.presetDate) {
+      setFormRepeatMode('date');
+      setFormSpecificDate(opts.presetDate);
+    } else if (opts?.presetWeek) {
+      setFormRepeatMode('month_week');
+      setFormTargetMonth(opts.presetMonth || currentMonthKey);
+      setFormTargetWeek(opts.presetWeek);
+    } else {
+      setFormRepeatMode('month_week');
+      setFormTargetMonth(currentMonthKey);
+      setFormTargetWeek(selectedWeek);
+    }
     setFormDays(ALL_DAYS);
     setFormRemindBefore(5);
     setFormSourceType(broadcastQueue.length > 0 ? 'audio' : bulletins.length > 0 ? 'bulletin' : 'radio');
@@ -297,8 +501,8 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
     setFormError('');
   };
 
-  const openCreateForm = (presetDate?: string) => {
-    resetForm(presetDate);
+  const openCreateForm = (opts?: { presetDate?: string; presetMonth?: string; presetWeek?: number }) => {
+    resetForm(opts);
     setShowForm(true);
   };
 
@@ -306,9 +510,19 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
     setEditingId(item.id);
     setFormTitle(item.title);
     setFormTime(item.time);
-    setFormRepeatMode(item.specificDate ? 'date' : 'weekly');
-    setFormSpecificDate(item.specificDate || todayIso);
-    setFormDays([...item.days]);
+    if (item.specificDate) {
+      setFormRepeatMode('date');
+      setFormSpecificDate(item.specificDate);
+    } else if (item.targetMonth && item.targetWeekOfMonth) {
+      setFormRepeatMode('month_week');
+      setFormTargetMonth(item.targetMonth);
+      setFormTargetWeek(item.targetWeekOfMonth);
+    } else {
+      setFormRepeatMode('weekly');
+      setFormTargetMonth(currentMonthKey);
+      setFormTargetWeek(1);
+    }
+    setFormDays(item.days.length > 0 ? [...item.days] : ALL_DAYS);
     setFormRemindBefore(item.remindBeforeMin ?? 5);
     setFormSourceType(item.sourceType);
     setFormSourceId(item.sourceId || '');
@@ -341,8 +555,8 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
       setFormError('Vui lòng nhập tên khung giờ phát sóng.');
       return;
     }
-    if (formRepeatMode === 'weekly' && formDays.length === 0) {
-      setFormError('Vui lòng chọn ít nhất một ngày phát trong tuần.');
+    if ((formRepeatMode === 'weekly' || formRepeatMode === 'month_week') && formDays.length === 0) {
+      setFormError('Vui lòng chọn ít nhất một thứ phát trong tuần.');
       return;
     }
     if (formRepeatMode === 'date' && !formSpecificDate) {
@@ -356,7 +570,7 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
 
     if (formSourceType === 'bulletin') {
       const matched = bulletins.find((b) => b.id === formSourceId);
-      sourceLabel = matched ? `Bản tin: ${matched.title}` : 'Bản tin tổng hợp trong ngày';
+      sourceLabel = matched ? `Văn bản: ${matched.title}` : 'Bản tin tổng hợp trong ngày';
     } else if (formSourceType === 'radio') {
       const matched = radioStations.find((r) => r.id === formSourceId) || radioStations[0];
       sourceLabel = matched ? matched.name : 'Kênh Radio trực tuyến';
@@ -374,6 +588,8 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
 
     const orderedDays = ALL_DAYS.filter((d) => formDays.includes(d));
     const specificDateVal = formRepeatMode === 'date' ? formSpecificDate : undefined;
+    const targetMonthVal = formRepeatMode === 'month_week' ? formTargetMonth : undefined;
+    const targetWeekVal = formRepeatMode === 'month_week' ? formTargetWeek : undefined;
 
     if (editingId) {
       onSchedulesChange((prev) =>
@@ -385,6 +601,8 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
                 time: formTime,
                 days: specificDateVal ? [] : orderedDays,
                 specificDate: specificDateVal,
+                targetMonth: targetMonthVal,
+                targetWeekOfMonth: targetWeekVal,
                 remindBeforeMin: formRemindBefore,
                 sourceType: formSourceType,
                 sourceId: formSourceId || undefined,
@@ -404,6 +622,8 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
         time: formTime,
         days: specificDateVal ? [] : orderedDays,
         specificDate: specificDateVal,
+        targetMonth: targetMonthVal,
+        targetWeekOfMonth: targetWeekVal,
         remindBeforeMin: formRemindBefore,
         sourceType: formSourceType,
         sourceId: formSourceId || undefined,
@@ -417,6 +637,22 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
       onSchedulesChange((prev) => [...prev, created]);
       if (specificDateVal) {
         setSelectedIsoDate(specificDateVal);
+        const [y, m, d] = specificDateVal.split('-').map(Number);
+        if (y && m && d) {
+          const parsed = new Date(y, m - 1, d);
+          setCalendarYear(y);
+          setCalendarMonth(m - 1);
+          setSelectedWeek(getWeekOfMonthMon(parsed));
+        }
+      } else if (targetMonthVal && targetWeekVal) {
+        const [yStr, mStr] = targetMonthVal.split('-');
+        const y = Number(yStr);
+        const mIdx = Number(mStr) - 1;
+        if (y && mIdx >= 0 && mIdx <= 11) {
+          setCalendarYear(y);
+          setCalendarMonth(mIdx);
+          setSelectedWeek(targetWeekVal);
+        }
       }
     }
 
@@ -436,8 +672,11 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
 
   const shiftMonth = (delta: number) => {
     const d = new Date(calendarYear, calendarMonth + delta, 1);
+    const nextKey = toMonthKey(d.getFullYear(), d.getMonth());
     setCalendarYear(d.getFullYear());
     setCalendarMonth(d.getMonth());
+    setSelectedWeek(nextKey === todayMonthKey ? todayWeekOfMonth : 1);
+    setInlineAddIso(null);
   };
 
   const jumpToToday = () => {
@@ -445,11 +684,13 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
     setCalendarYear(d.getFullYear());
     setCalendarMonth(d.getMonth());
     setSelectedIsoDate(toLocalIsoDate(d));
+    setSelectedWeek(getWeekOfMonthMon(d));
+    setInlineAddIso(null);
   };
 
   const sourceTypeLabel = (t: ScheduleSourceType) => {
     if (t === 'radio') return 'Tiếp sóng Radio';
-    if (t === 'bulletin') return 'Bản tin quản lý';
+    if (t === 'bulletin') return 'Văn bản quản lý';
     return 'File Phòng thu / Âm thanh';
   };
 
@@ -481,7 +722,8 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-white/12 text-xs">
             <span className="text-[#E8DDD4]">
-              Hôm nay ({todayCode}): <strong className="text-white tabular-nums">{todayCount}</strong> lịch · Đang bật:{' '}
+              Tuần {todayWeekOfMonth} · Hôm nay ({todayCode}):{' '}
+              <strong className="text-white tabular-nums">{todayCount}</strong> lịch · Đang bật:{' '}
               <strong className="text-white tabular-nums">{activeCount}/{schedules.length}</strong>
             </span>
             <button
@@ -498,7 +740,7 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
         <div className="lg:col-span-7 bg-white border border-[#E6E1D8] rounded-2xl p-5 flex flex-col justify-between gap-4 shadow-sm">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="space-y-1 min-w-0">
-              <div className="text-[11px] font-bold text-[#A61B24] uppercase tracking-wider">Khung giờ phát sóng tiếp theo</div>
+              <div className="text-[11px] font-bold text-[#A61B24]">Khung giờ phát sóng tiếp theo</div>
               {nextScheduleInfo ? (
                 <>
                   <h2 className="text-lg font-bold text-[#1F1A17] truncate">
@@ -523,7 +765,7 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
 
             {nextScheduleInfo && (
               <div className="text-right shrink-0 px-3.5 py-2 rounded-xl bg-[#FBF6E8] border border-[#E8D5A3]">
-                <div className="text-[10px] uppercase tracking-wider font-semibold text-[#8A5A12]">Đếm ngược</div>
+                <div className="text-[10px] font-semibold text-[#8A5A12]">Đếm ngược</div>
                 <div className="text-xl font-bold font-mono tabular-nums text-[#A61B24]">
                   {formatCountdown(nextScheduleInfo.at.getTime() - now.getTime())}
                 </div>
@@ -596,14 +838,14 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
         </div>
       </section>
 
-      {/* Biểu mẫu tạo / chỉnh sửa lịch phát (hỗ trợ cả theo Thứ trong tuần và Ngày cụ thể trong tháng) */}
+      {/* Biểu mẫu tạo / chỉnh sửa lịch phát (hỗ trợ Theo tuần trong tháng / Lặp hàng tuần / Ngày cụ thể) */}
       <AnimatePresence>
         {showForm && (
           <motion.section
             initial={{ opacity: 0, y: -8 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -8 }}
-            transition={{ duration: 0.22, ease: SMOOTH_EASE }}
+            transition={{ duration: 0.2, ease: SMOOTH_EASE }}
             className="bg-white border border-[#DFB350] rounded-2xl p-5 sm:p-6 space-y-4 shadow-sm"
           >
             <div className="flex items-center justify-between gap-3 pb-3 border-b border-[#EFECE6]">
@@ -673,19 +915,30 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
                 </select>
               </div>
 
-              {/* Chọn kiểu lịch: Theo thứ trong tuần HOẶC Ngày cụ thể trong tháng */}
+              {/* Chọn kiểu lịch: Theo tuần trong tháng / Lặp hàng tuần / Ngày cụ thể */}
               <div className="md:col-span-12 rounded-xl bg-[#F8F6F1] border border-[#E6E1D8] p-4 space-y-3">
                 <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-[#EFECE6] rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => setFormRepeatMode('month_week')}
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+                      formRepeatMode === 'month_week'
+                        ? 'bg-[#A61B24] text-white shadow-sm'
+                        : 'text-[#5C534D] hover:text-[#1F1A17]'
+                    }`}
+                  >
+                    Theo tuần trong tháng
+                  </button>
                   <button
                     type="button"
                     onClick={() => setFormRepeatMode('weekly')}
                     className={`px-3.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
                       formRepeatMode === 'weekly'
-                        ? 'bg-[#A61B24] text-white shadow-sm'
+                        ? 'bg-[#147D63] text-white shadow-sm'
                         : 'text-[#5C534D] hover:text-[#1F1A17]'
                     }`}
                   >
-                    Lặp theo các ngày trong tuần
+                    Lặp cố định mọi tuần
                   </button>
                   <button
                     type="button"
@@ -696,19 +949,59 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
                         : 'text-[#5C534D] hover:text-[#1F1A17]'
                     }`}
                   >
-                    Phát vào ngày cụ thể trong tháng
+                    Ngày cụ thể
                   </button>
                 </div>
 
-                {formRepeatMode === 'weekly' ? (
-                  <div className="space-y-2.5">
+                {formRepeatMode === 'month_week' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                    <div className="sm:col-span-4">
+                      <label className="block text-xs font-semibold text-[#5C534D] mb-1">Tháng phát sóng</label>
+                      <input
+                        type="month"
+                        value={formTargetMonth}
+                        onChange={(e) => {
+                          setFormTargetMonth(e.target.value);
+                          setFormTargetWeek(1);
+                        }}
+                        className="w-full px-3 py-1.5 text-sm font-mono border border-[#DFD8CC] rounded-xl bg-white text-[#1F1A17]"
+                      />
+                    </div>
+                    <div className="sm:col-span-8">
+                      <label className="block text-xs font-semibold text-[#5C534D] mb-1">Chọn tuần trong tháng</label>
+                      <div className="flex flex-wrap gap-1.5">
+                        {formMonthWeeks.map((wk) => {
+                          const active = formTargetWeek === wk.weekNumber;
+                          return (
+                            <button
+                              key={wk.weekNumber}
+                              type="button"
+                              onClick={() => setFormTargetWeek(wk.weekNumber)}
+                              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer transition-colors tabular-nums ${
+                                active
+                                  ? 'bg-[#A61B24] border-[#A61B24] text-white'
+                                  : 'bg-white border-[#DFD8CC] text-[#4A423D] hover:border-[#A61B24]'
+                              }`}
+                            >
+                              Tuần {wk.weekNumber} ({wk.rangeLabel})
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {formRepeatMode !== 'date' ? (
+                  <div className="space-y-2">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="text-[#6B615A] font-medium">Chọn thứ trong tuần:</span>
                       <button
                         type="button"
                         onClick={() => setFormDays(ALL_DAYS)}
                         className="text-[#A61B24] hover:underline font-semibold cursor-pointer"
                       >
-                        Hàng ngày
+                        Cả tuần
                       </button>
                       <span className="text-[#D2C9BC]">·</span>
                       <button
@@ -772,7 +1065,7 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
                   className="w-full px-3.5 py-2 text-sm border border-[#DFD8CC] rounded-xl bg-white text-[#1F1A17]"
                 >
                   <option value="audio">File Phòng thu / Giọng đọc Mục 1</option>
-                  <option value="bulletin">Bản tin từ Quản lý tin (Mục 4)</option>
+                  <option value="bulletin">Văn bản từ Quản lý văn bản</option>
                   <option value="radio">Tiếp sóng kênh Radio trực tuyến</option>
                 </select>
               </div>
@@ -782,7 +1075,7 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
                   {formSourceType === 'radio'
                     ? 'Chọn kênh Radio tiếp sóng'
                     : formSourceType === 'bulletin'
-                    ? 'Chọn bản tin đã lưu'
+                    ? 'Chọn văn bản đã lưu'
                     : 'Chọn file đã làm hoặc tải file MP3/WAV'}
                 </label>
 
@@ -807,7 +1100,8 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
                     <option value="">-- Bản tin tổng hợp mới nhất --</option>
                     {bulletins.map((b) => (
                       <option key={b.id} value={b.id}>
-                        [{b.category}] {b.title}
+                        {b.title}
+                        {b.attachmentName || b.wordFileName ? ` (${b.attachmentName || b.wordFileName})` : ''}
                       </option>
                     ))}
                   </select>
@@ -897,38 +1191,38 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
         )}
       </AnimatePresence>
 
-      {/* Thanh chuyển 3 chế độ xem: Lịch tháng / Lịch tuần / Danh sách */}
+      {/* Khối hiển thị Lịch phát tin: Mặc định là Từng tuần trong tháng */}
       <section className="bg-white border border-[#E6E1D8] rounded-2xl shadow-sm p-5 sm:p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-[#F2EFE8] rounded-xl">
             <button
               type="button"
+              onClick={() => setViewMode('month_weeks')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold cursor-pointer transition-colors whitespace-nowrap ${
+                viewMode === 'month_weeks'
+                  ? 'bg-[#A61B24] text-white shadow-sm'
+                  : 'text-[#5C534D] hover:text-[#1F1A17]'
+              }`}
+            >
+              <CalendarDays className="w-3.5 h-3.5" />
+              <span>Từng tuần trong tháng</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setViewMode('month')}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold cursor-pointer transition-colors whitespace-nowrap ${
                 viewMode === 'month'
                   ? 'bg-[#A61B24] text-white shadow-sm'
                   : 'text-[#5C534D] hover:text-[#1F1A17]'
               }`}
             >
               <Calendar className="w-3.5 h-3.5" />
-              <span>Lịch theo tháng</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('week')}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
-                viewMode === 'week'
-                  ? 'bg-[#A61B24] text-white shadow-sm'
-                  : 'text-[#5C534D] hover:text-[#1F1A17]'
-              }`}
-            >
-              <CalendarDays className="w-3.5 h-3.5" />
-              <span>Lịch theo tuần</span>
+              <span>Lịch tổng tháng</span>
             </button>
             <button
               type="button"
               onClick={() => setViewMode('list')}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold cursor-pointer transition-colors whitespace-nowrap ${
                 viewMode === 'list'
                   ? 'bg-[#A61B24] text-white shadow-sm'
                   : 'text-[#5C534D] hover:text-[#1F1A17]'
@@ -939,7 +1233,7 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
             </button>
           </div>
 
-          {viewMode === 'month' && (
+          {(viewMode === 'month_weeks' || viewMode === 'month') && (
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -963,23 +1257,427 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
               <button
                 type="button"
                 onClick={jumpToToday}
-                className="px-3 py-1.5 rounded-lg bg-[#FBF6E8] border border-[#E8D5A3] text-[#7A4B0E] text-xs font-semibold hover:bg-[#F5EBD0] cursor-pointer transition-colors"
+                className="px-3 py-1.5 rounded-lg bg-[#FBF6E8] border border-[#E8D5A3] text-[#7A4B0E] text-xs font-semibold hover:bg-[#F5EBD0] cursor-pointer transition-colors whitespace-nowrap"
               >
-                Hôm nay
+                Tuần hiện tại
               </button>
             </div>
           )}
         </div>
 
         <AnimatePresence mode="wait">
-          {/* CHẾ ĐỘ 1: LỊCH THEO THÁNG */}
+          {/* CHẾ ĐỘ CHÍNH: LỊCH PHÁT TIN THEO TỪNG TUẦN TRONG THÁNG */}
+          {viewMode === 'month_weeks' && (
+            <motion.div
+              key="view-month-weeks"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.2, ease: SMOOTH_EASE }}
+              className="space-y-4"
+            >
+              {/* Thanh chọn Tuần 1 / Tuần 2 / Tuần 3 / Tuần 4 / Tuần 5 — ấn tuần nào hiện đúng tuần đó */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+                {monthWeeksWithSchedules.map((wk) => {
+                  const isCurrentWeek =
+                    currentMonthKey === todayMonthKey && wk.weekNumber === todayWeekOfMonth;
+                  const active = activeWeekObj?.weekNumber === wk.weekNumber;
+                  return (
+                    <button
+                      key={wk.weekNumber}
+                      type="button"
+                      onClick={() => {
+                        setSelectedWeek(wk.weekNumber);
+                        setInlineAddIso(null);
+                      }}
+                      className={`px-3.5 py-2.5 rounded-xl border text-left cursor-pointer transition-all ${
+                        active
+                          ? 'bg-[#A61B24] border-[#A61B24] text-white shadow-sm'
+                          : isCurrentWeek
+                          ? 'bg-[#FBF6E8] border-[#DFB350] text-[#7A4B0E] hover:bg-[#F7EED3]'
+                          : 'bg-[#FAF8F4] border-[#E6E1D8] text-[#1F1A17] hover:border-[#C9BFB0] hover:bg-white'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-xs font-bold tabular-nums">
+                          Tuần {wk.weekNumber}
+                        </span>
+                        <span
+                          className={`text-[11px] font-semibold tabular-nums ${
+                            active ? 'text-[#F5D67B]' : 'text-[#147D63]'
+                          }`}
+                        >
+                          {wk.activeSlotsCount} lịch
+                        </span>
+                      </div>
+                      <div
+                        className={`text-[11px] font-mono tabular-nums mt-0.5 ${
+                          active ? 'text-white/85' : 'text-[#6B615A]'
+                        }`}
+                      >
+                        {wk.rangeLabel}
+                        {isCurrentWeek && !active ? ' · Hiện tại' : ''}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Khung thêm nhanh nội dung phát tin cho tuần đang xem: Thứ mấy · Mấy giờ · Phát nội dung gì */}
+              {activeWeekObj && (
+                <div className="rounded-xl border border-[#DFB350]/70 bg-[#FDFBF5] p-4 space-y-2.5">
+                  <div className="text-xs font-bold text-[#1F1A17]">
+                    Thêm nhanh nội dung cho Tuần {activeWeekObj.weekNumber} ({activeWeekObj.rangeLabel}) — Chọn thứ · Mấy giờ · Nội dung phát
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
+                    <div className="sm:col-span-3">
+                      <select
+                        value={quickDayCode}
+                        onChange={(e) => setQuickDayCode(e.target.value as ScheduleDayCode | 'ALL_WEEK')}
+                        aria-label="Chọn thứ trong tuần"
+                        className="w-full px-3 py-2 text-xs font-semibold border border-[#DFD8CC] rounded-xl bg-white text-[#1F1A17]"
+                      >
+                        {activeWeekObj.days
+                          .filter((d) => d.inCurrentMonth)
+                          .map((d) => (
+                            <option key={d.iso} value={d.code}>
+                              {DAY_CODE_TO_FULL_LABEL[d.code]} ({formatDayMonth(d.date)})
+                            </option>
+                          ))}
+                        <option value="ALL_WEEK">Cả tuần {activeWeekObj.weekNumber} (Thứ 2 – Chủ nhật)</option>
+                      </select>
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <input
+                        type="time"
+                        value={quickTime}
+                        onChange={(e) => setQuickTime(e.target.value)}
+                        aria-label="Giờ phát"
+                        className="w-full px-3 py-2 text-xs font-mono font-bold tabular-nums border border-[#DFD8CC] rounded-xl bg-white text-[#1F1A17]"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-5">
+                      <input
+                        type="text"
+                        value={quickContent}
+                        onChange={(e) => {
+                          setQuickContent(e.target.value);
+                          if (quickError) setQuickError('');
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') handleQuickAddContent();
+                        }}
+                        placeholder="Phát nội dung gì? (VD: Bản tin thi đua sáng...)"
+                        className="w-full px-3 py-2 text-xs border border-[#DFD8CC] rounded-xl bg-white text-[#1F1A17] placeholder:text-[#9A9088] focus:border-[#A61B24] focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <button
+                        type="button"
+                        onClick={handleQuickAddContent}
+                        className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#A61B24] hover:bg-[#8C151D] text-white text-xs font-bold cursor-pointer whitespace-nowrap transition-colors"
+                      >
+                        <Plus className="w-3.5 h-3.5 text-[#F5D67B]" />
+                        <span>Thêm nội dung</span>
+                      </button>
+                    </div>
+                  </div>
+                  {quickError && (
+                    <div className="text-xs font-medium text-[#B42318]">{quickError}</div>
+                  )}
+                </div>
+              )}
+
+              {/* Hiển thị duy nhất tuần đang chọn — từng Thứ (Thứ 2 → Chủ nhật) + nút thêm nội dung ngay trên từng thứ */}
+              {activeWeekObj && (() => {
+                const wk = activeWeekObj;
+                const isCurrentWeek =
+                  currentMonthKey === todayMonthKey && wk.weekNumber === todayWeekOfMonth;
+                const inMonthDays = wk.days.filter((d) => d.inCurrentMonth);
+                const hasPrevWeek = wk.weekNumber > 1;
+                const hasNextWeek = wk.weekNumber < monthWeeksWithSchedules.length;
+                return (
+                  <div
+                    key={`${currentMonthKey}-w${wk.weekNumber}`}
+                    className={`rounded-2xl border overflow-hidden ${
+                      isCurrentWeek ? 'border-[#DFB350] bg-white' : 'border-[#E6E1D8] bg-white'
+                    }`}
+                  >
+                    <div className="px-4 py-3 border-b border-[#E6E1D8] bg-[#FAF8F4] flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-baseline gap-2">
+                        <h3 className="text-sm font-bold text-[#1F1A17] tabular-nums">
+                          Tuần {wk.weekNumber} — Tháng {String(calendarMonth + 1).padStart(2, '0')}/{calendarYear}
+                        </h3>
+                        <span className="text-xs text-[#6B615A] tabular-nums">
+                          ({wk.rangeLabel})
+                        </span>
+                        <span className="text-xs text-[#147D63] font-semibold tabular-nums">
+                          · {wk.activeSlotsCount} khung phát
+                        </span>
+                        {isCurrentWeek && (
+                          <span className="text-xs font-bold text-[#A61B24]">· Tuần hiện tại</span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={!hasPrevWeek}
+                          onClick={() => {
+                            if (hasPrevWeek) {
+                              setSelectedWeek(wk.weekNumber - 1);
+                              setInlineAddIso(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DFD8CC] bg-white hover:bg-[#F8F6F1] disabled:opacity-40 disabled:cursor-not-allowed text-[#4A423D] text-xs font-semibold cursor-pointer transition-colors"
+                        >
+                          <ChevronLeft className="w-3.5 h-3.5" />
+                          <span>Tuần trước</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!hasNextWeek}
+                          onClick={() => {
+                            if (hasNextWeek) {
+                              setSelectedWeek(wk.weekNumber + 1);
+                              setInlineAddIso(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DFD8CC] bg-white hover:bg-[#F8F6F1] disabled:opacity-40 disabled:cursor-not-allowed text-[#4A423D] text-xs font-semibold cursor-pointer transition-colors"
+                        >
+                          <span>Tuần sau</span>
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openCreateForm({
+                              presetMonth: currentMonthKey,
+                              presetWeek: wk.weekNumber,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#DFD8CC] bg-white hover:bg-[#F8F6F1] text-[#1F1A17] text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap"
+                        >
+                          <Plus className="w-3.5 h-3.5 text-[#A61B24]" />
+                          <span>Thêm lịch nâng cao</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Bảng hiển thị từng Thứ trong tuần (Thứ 2, Thứ 3, Thứ 4, Thứ 5, Thứ 6, Thứ 7, Chủ nhật) */}
+                    <div className="divide-y divide-[#EFECE6]">
+                      {inMonthDays.map((dayObj) => {
+                          const isToday = dayObj.iso === todayIso;
+                          const isAddingHere = inlineAddIso === dayObj.iso;
+                          return (
+                            <div
+                              key={dayObj.iso}
+                              className={`grid grid-cols-1 md:grid-cols-12 gap-3 px-4 py-3 transition-colors ${
+                                isToday ? 'bg-[#F4FBF8]' : 'hover:bg-[#FDFCF9]'
+                              }`}
+                            >
+                              {/* Cột Thứ & Ngày */}
+                              <div className="md:col-span-3 lg:col-span-2 flex md:flex-col justify-between md:justify-start gap-1">
+                                <div>
+                                  <div className="flex items-center gap-1.5">
+                                    <span
+                                      className={`text-sm font-bold ${
+                                        isToday
+                                          ? 'text-[#147D63]'
+                                          : dayObj.code === 'T7' || dayObj.code === 'CN'
+                                          ? 'text-[#A61B24]'
+                                          : 'text-[#1F1A17]'
+                                      }`}
+                                    >
+                                      {DAY_CODE_TO_FULL_LABEL[dayObj.code]}
+                                    </span>
+                                    {isToday && (
+                                      <span className="text-[11px] font-bold text-[#147D63]">· Hôm nay</span>
+                                    )}
+                                  </div>
+                                  <div className="text-xs font-mono tabular-nums text-[#6B615A]">
+                                    Ngày {formatDayMonth(dayObj.date)}/{dayObj.date.getFullYear()}
+                                  </div>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (isAddingHere) {
+                                      setInlineAddIso(null);
+                                      setInlineAddContent('');
+                                    } else {
+                                      setInlineAddIso(dayObj.iso);
+                                      setInlineAddTime('06:30');
+                                      setInlineAddContent('');
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 self-start mt-1 text-xs font-semibold text-[#A61B24] hover:underline cursor-pointer whitespace-nowrap"
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                  <span>{isAddingHere ? 'Đóng' : 'Thêm nội dung'}</span>
+                                </button>
+                              </div>
+
+                              {/* Cột Giờ phát & Nội dung phát của Thứ này */}
+                              <div className="md:col-span-9 lg:col-span-10 space-y-2">
+                                {isAddingHere && (
+                                  <div className="rounded-xl border border-[#DFB350] bg-[#FDFBF5] p-2.5 flex flex-wrap items-center gap-2">
+                                    <input
+                                      type="time"
+                                      value={inlineAddTime}
+                                      onChange={(e) => setInlineAddTime(e.target.value)}
+                                      aria-label={`Giờ phát ${DAY_CODE_TO_FULL_LABEL[dayObj.code]}`}
+                                      className="px-2.5 py-1.5 text-xs font-mono font-bold tabular-nums border border-[#DFD8CC] rounded-lg bg-white text-[#1F1A17]"
+                                    />
+                                    <input
+                                      type="text"
+                                      value={inlineAddContent}
+                                      onChange={(e) => setInlineAddContent(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') handleSaveInlineDayContent(dayObj.iso);
+                                        if (e.key === 'Escape') {
+                                          setInlineAddIso(null);
+                                          setInlineAddContent('');
+                                        }
+                                      }}
+                                      autoFocus
+                                      placeholder={`Nhập nội dung phát cho ${DAY_CODE_TO_FULL_LABEL[dayObj.code]} (${formatDayMonth(dayObj.date)})...`}
+                                      className="flex-1 min-w-[200px] px-3 py-1.5 text-xs border border-[#DFD8CC] rounded-lg bg-white text-[#1F1A17] placeholder:text-[#9A9088] focus:border-[#A61B24] focus:outline-none"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSaveInlineDayContent(dayObj.iso)}
+                                      className="px-3.5 py-1.5 rounded-lg bg-[#A61B24] hover:bg-[#8C151D] text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+                                    >
+                                      Lưu
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setInlineAddIso(null);
+                                        setInlineAddContent('');
+                                      }}
+                                      className="px-2.5 py-1.5 rounded-lg border border-[#DFD8CC] bg-white text-[#5C534D] text-xs font-semibold hover:bg-[#F8F6F1] cursor-pointer"
+                                    >
+                                      Hủy
+                                    </button>
+                                  </div>
+                                )}
+
+                                {dayObj.items.length === 0 ? (
+                                  !isAddingHere && (
+                                    <div className="text-xs text-[#9A9088] py-1">
+                                      Chưa có nội dung phát sóng cho {DAY_CODE_TO_FULL_LABEL[dayObj.code]}.
+                                    </div>
+                                  )
+                                ) : (
+                                  <div className="space-y-1.5">
+                                    {dayObj.items.map((item) => (
+                                      <div
+                                        key={item.id}
+                                        className={`rounded-xl border px-3 py-2 flex flex-wrap items-center justify-between gap-2 transition-colors ${
+                                          !item.enabled
+                                            ? 'border-[#ECE7DF] bg-[#FAF8F5] opacity-55'
+                                            : item.specificDate
+                                            ? 'border-[#C6D5EE] bg-[#F5F8FE]'
+                                            : item.targetWeekOfMonth
+                                            ? 'border-[#DFB350] bg-[#FDFBF3]'
+                                            : 'border-[#E6E1D8] bg-[#FAF8F4]'
+                                        }`}
+                                      >
+                                        <div className="flex flex-wrap items-baseline gap-2.5 min-w-0 flex-1">
+                                          <span className="font-mono text-sm font-bold text-[#A61B24] tabular-nums shrink-0">
+                                            {item.time}
+                                          </span>
+                                          <span className="text-xs font-bold text-[#1F1A17]">
+                                            {item.title}
+                                          </span>
+                                          {item.sourceLabel && item.sourceLabel !== item.title && (
+                                            <span className="text-xs text-[#6B615A] truncate">
+                                              · {item.sourceLabel}
+                                            </span>
+                                          )}
+                                          {item.note && (
+                                            <span className="text-xs text-[#8A8078] truncate">
+                                              · {item.note}
+                                            </span>
+                                          )}
+                                        </div>
+
+                                        <div className="inline-flex items-center gap-2.5 shrink-0">
+                                          <button
+                                            type="button"
+                                            onClick={() => onTriggerBroadcast(item)}
+                                            className="inline-flex items-center gap-1 text-xs font-bold text-[#147D63] hover:text-[#A61B24] cursor-pointer"
+                                            title="Phát ngay"
+                                          >
+                                            <Play className="w-3.5 h-3.5" />
+                                            <span>Phát</span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => openEditForm(item)}
+                                            className="text-[#6B615A] hover:text-[#1F1A17] cursor-pointer"
+                                            title="Chỉnh sửa"
+                                          >
+                                            <Edit3 className="w-3.5 h-3.5" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              onSchedulesChange((prev) =>
+                                                prev.map((s) =>
+                                                  s.id === item.id ? { ...s, enabled: !s.enabled } : s
+                                                )
+                                              )
+                                            }
+                                            className={`cursor-pointer ${
+                                              item.enabled ? 'text-[#147D63]' : 'text-[#8A8078]'
+                                            }`}
+                                            title={item.enabled ? 'Tạm tắt lịch này' : 'Bật lại lịch này'}
+                                          >
+                                            <Power className="w-3.5 h-3.5" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              onSchedulesChange((prev) =>
+                                                prev.filter((s) => s.id !== item.id)
+                                              )
+                                            }
+                                            className="text-[#B42318] hover:text-[#8C151D] cursor-pointer"
+                                            title="Xóa nội dung phát"
+                                          >
+                                            <Trash2 className="w-3.5 h-3.5" />
+                                          </button>
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
+            </motion.div>
+          )}
+
+          {/* CHẾ ĐỘ 2: LỊCH TỔNG THÁNG */}
           {viewMode === 'month' && (
             <motion.div
               key="view-month"
               initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.22, ease: SMOOTH_EASE }}
+              transition={{ duration: 0.2, ease: SMOOTH_EASE }}
               className="grid grid-cols-1 xl:grid-cols-12 gap-5"
             >
               <div className="xl:col-span-8">
@@ -1002,6 +1700,7 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
                   {monthGridDays.map((cell) => {
                     const isToday = cell.iso === todayIso;
                     const isSelected = cell.iso === selectedIsoDate;
+                    const activeItems = cell.items.filter((x) => x.enabled);
                     return (
                       <button
                         key={cell.iso}
@@ -1029,29 +1728,31 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
                           >
                             {cell.date.getDate()}
                           </span>
-                          {cell.items.length > 0 && (
+                          {activeItems.length > 0 && (
                             <span className="text-[10px] font-semibold text-[#147D63] tabular-nums">
-                              {cell.items.length} lịch
+                              {activeItems.length} lịch
                             </span>
                           )}
                         </div>
 
                         <div className="space-y-0.5 mt-1">
-                          {cell.items.slice(0, 2).map((s) => (
+                          {activeItems.slice(0, 2).map((s) => (
                             <div
                               key={s.id}
                               className={`text-[10px] font-semibold truncate px-1.5 py-0.5 rounded ${
                                 s.specificDate
                                   ? 'bg-[#EFF5FD] text-[#244C8F]'
+                                  : s.targetWeekOfMonth
+                                  ? 'bg-[#FBF4DF] text-[#8A5A12]'
                                   : 'bg-[#FDF2F2] text-[#A61B24]'
                               }`}
                             >
                               {s.time} {s.title}
                             </div>
                           ))}
-                          {cell.items.length > 2 && (
+                          {activeItems.length > 2 && (
                             <div className="text-[10px] font-medium text-[#6B615A] pl-1">
-                              +{cell.items.length - 2} khung nữa
+                              +{activeItems.length - 2} khung nữa
                             </div>
                           )}
                         </div>
@@ -1066,7 +1767,7 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#E6E1D8]">
                     <div>
-                      <div className="text-[11px] font-semibold uppercase tracking-wider text-[#6B615A]">
+                      <div className="text-[11px] font-semibold text-[#6B615A]">
                         Lịch phát trong ngày
                       </div>
                       <div className="text-base font-bold text-[#1F1A17] tabular-nums">
@@ -1075,7 +1776,7 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
                     </div>
                     <button
                       type="button"
-                      onClick={() => openCreateForm(selectedIsoDate)}
+                      onClick={() => openCreateForm({ presetDate: selectedIsoDate })}
                       className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#A61B24] text-white text-xs font-bold hover:bg-[#8C151D] cursor-pointer transition-colors"
                     >
                       <Plus className="w-3.5 h-3.5" />
@@ -1084,8 +1785,8 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
                   </div>
 
                   {selectedDateSchedules.length === 0 ? (
-                    <div className="py-10 text-center text-xs text-[#6B615A] space-y-2">
-                      <p>Không có lịch phát sóng nào trong ngày {formatViDateFromIso(selectedIsoDate)}.</p>
+                    <div className="py-10 text-center text-xs text-[#6B615A]">
+                      Không có lịch phát sóng nào trong ngày {formatViDateFromIso(selectedIsoDate)}.
                     </div>
                   ) : (
                     <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
@@ -1102,6 +1803,11 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
                                 <span className="font-mono text-sm font-bold text-[#A61B24] tabular-nums">
                                   {item.time}
                                 </span>
+                                {item.targetWeekOfMonth && (
+                                  <span className="text-[11px] font-semibold text-[#8A5A12]">
+                                    · Tuần {item.targetWeekOfMonth}
+                                  </span>
+                                )}
                                 {item.specificDate && (
                                   <span className="text-[11px] font-semibold text-[#244C8F]">
                                     · Lịch riêng ngày
@@ -1154,87 +1860,6 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
             </motion.div>
           )}
 
-          {/* CHẾ ĐỘ 2: LỊCH THEO TUẦN */}
-          {viewMode === 'week' && (
-            <motion.div
-              key="view-week"
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.22, ease: SMOOTH_EASE }}
-              className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-2.5"
-            >
-              {currentWeekDays.map((dayObj) => {
-                const isToday = dayObj.iso === todayIso;
-                return (
-                  <div
-                    key={dayObj.iso}
-                    className={`rounded-xl border flex flex-col overflow-hidden ${
-                      isToday ? 'border-2 border-[#147D63] bg-[#F4FBF8]' : 'border-[#E6E1D8] bg-[#FAF8F4]'
-                    }`}
-                  >
-                    <div
-                      className={`px-3 py-2.5 flex items-center justify-between ${
-                        isToday ? 'bg-[#147D63] text-white' : 'bg-[#F4F1EA] text-[#1F1A17] border-b border-[#E6E1D8]'
-                      }`}
-                    >
-                      <div>
-                        <div className="text-xs font-bold">{dayObj.code}</div>
-                        <div className="text-[11px] font-mono tabular-nums opacity-85">
-                          {String(dayObj.date.getDate()).padStart(2, '0')}/
-                          {String(dayObj.date.getMonth() + 1).padStart(2, '0')}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => openCreateForm(dayObj.iso)}
-                        title={`Thêm lịch cho ${dayObj.code}`}
-                        className={`p-1 rounded-md cursor-pointer transition-colors ${
-                          isToday ? 'bg-white/20 hover:bg-white/35 text-white' : 'hover:bg-[#E6E1D8] text-[#5C534D]'
-                        }`}
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-
-                    <div className="p-2 space-y-2 flex-1 min-h-[220px]">
-                      {dayObj.items.length === 0 ? (
-                        <div className="text-[11px] text-[#8A8078] text-center py-6">Trống</div>
-                      ) : (
-                        dayObj.items.map((item) => (
-                          <div
-                            key={item.id}
-                            className={`rounded-lg border p-2.5 bg-white space-y-1 ${
-                              item.enabled ? 'border-[#E6E1D8]' : 'border-[#E6E1D8] opacity-55'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-1">
-                              <span className="font-mono text-xs font-bold text-[#A61B24] tabular-nums">
-                                {item.time}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => onTriggerBroadcast(item)}
-                                className="text-[#147D63] hover:text-[#A61B24] cursor-pointer"
-                                title="Phát ngay"
-                              >
-                                <Play className="w-3 h-3" />
-                              </button>
-                            </div>
-                            <div className="text-[11px] font-bold text-[#1F1A17] leading-snug line-clamp-2">
-                              {item.title}
-                            </div>
-                            <div className="text-[10px] text-[#6B615A] truncate">{item.durationMin} phút</div>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </motion.div>
-          )}
-
           {/* CHẾ ĐỘ 3: DANH SÁCH CHI TIẾT */}
           {viewMode === 'list' && (
             <motion.div
@@ -1242,7 +1867,7 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
               initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.22, ease: SMOOTH_EASE }}
+              transition={{ duration: 0.2, ease: SMOOTH_EASE }}
               className="space-y-4"
             >
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1282,7 +1907,7 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Tìm khung giờ, ngày hoặc nội dung..."
+                    placeholder="Tìm khung giờ, tuần hoặc nội dung..."
                     className="w-full pl-10 pr-3.5 py-2 text-sm border border-[#DFD8CC] rounded-xl bg-white text-[#1F1A17]"
                   />
                 </div>
@@ -1306,7 +1931,7 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
                       <tr className="bg-[#F4F1EA] text-[#4A423D] border-b border-[#E6E1D8] text-xs">
                         <th className="py-3 px-4 font-semibold whitespace-nowrap">Giờ phát</th>
                         <th className="py-3 px-3.5 font-semibold">Chương trình &amp; Nguồn phát</th>
-                        <th className="py-3 px-3.5 font-semibold whitespace-nowrap">Lịch ngày / tuần</th>
+                        <th className="py-3 px-3.5 font-semibold whitespace-nowrap">Tuần / Ngày phát</th>
                         <th className="py-3 px-3.5 font-semibold whitespace-nowrap">Nhắc giờ</th>
                         <th className="py-3 px-3.5 font-semibold whitespace-nowrap">Trạng thái</th>
                         <th className="py-3 px-4 font-semibold text-right whitespace-nowrap">Thao tác</th>
@@ -1360,7 +1985,11 @@ export const BroadcastSchedulePanel: React.FC<BroadcastSchedulePanelProps> = ({
                             <td className="py-3.5 px-3.5 align-top text-xs whitespace-nowrap font-semibold">
                               <span
                                 className={
-                                  item.specificDate ? 'text-[#244C8F]' : 'text-[#4A423D]'
+                                  item.specificDate
+                                    ? 'text-[#244C8F]'
+                                    : item.targetWeekOfMonth
+                                    ? 'text-[#8A5A12]'
+                                    : 'text-[#4A423D]'
                                 }
                               >
                                 {formatDaysSummary(item)}

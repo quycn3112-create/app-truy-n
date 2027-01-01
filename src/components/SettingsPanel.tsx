@@ -409,10 +409,10 @@ export function SettingsPanel({
               </span>
               <div>
                 <h3 className="text-sm font-bold text-[#0F172A]">
-                  Tăng tốc GPU tích hợp sẵn (Card tích hợp &amp; Card rời)
+                  Tự động bật GPU tích hợp sẵn (Card tích hợp &amp; Card rời)
                 </h3>
                 <p className="text-[11px] text-[#64748B]">
-                  Tự động tận dụng WebGPU trình duyệt &amp; GPU phần cứng (NVIDIA CUDA · DirectML Intel/AMD · Apple CoreML)
+                  Tự động kích hoạt khi mở ứng dụng — hỗ trợ WebGPU trình duyệt &amp; GPU máy tính (NVIDIA CUDA · DirectML Intel/AMD · Apple CoreML)
                 </p>
               </div>
             </div>
@@ -428,7 +428,7 @@ export function SettingsPanel({
                       className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#B91C1C] text-xs font-bold cursor-pointer disabled:opacity-60"
                     >
                       <Square className="w-3.5 h-3.5" />
-                      <span>Tắt GPU tích hợp</span>
+                      <span>Tắt tạm GPU</span>
                     </button>
                   ) : (
                     <button
@@ -444,10 +444,8 @@ export function SettingsPanel({
                       <Play className="w-3.5 h-3.5" />
                       <span>
                         {embeddedGpu.state === 'installing' || embeddedGpu.state === 'starting'
-                          ? 'Đang bật GPU...'
-                          : embeddedGpu.installed
-                          ? 'Bật GPU tích hợp ngay'
-                          : 'Kích hoạt GPU trong App (1 chạm)'}
+                          ? 'Đang tự bật GPU...'
+                          : 'Bật lại GPU ngay'}
                       </span>
                     </button>
                   )}
@@ -486,15 +484,17 @@ export function SettingsPanel({
                   <span className="inline-flex items-center gap-1.5">
                     <Zap className="w-3.5 h-3.5 shrink-0" />
                     {embeddedGpu?.ready || (gpuHealth?.reachable && gpuHealth.ready)
-                      ? `GPU đang chạy trực tiếp: ${embeddedGpu?.activeGpuName || gpuHealth?.gpuName}`
+                      ? `GPU đã tự động bật: ${embeddedGpu?.activeGpuName || gpuHealth?.gpuName}`
                       : embeddedGpu?.state === 'installing' || embeddedGpu?.state === 'starting'
-                      ? embeddedGpu.phaseMessage
+                      ? `Đang tự động khởi chạy GPU: ${embeddedGpu.phaseMessage}`
                       : embeddedGpu?.state === 'error'
                       ? embeddedGpu.error || embeddedGpu.phaseMessage
                       : embeddedGpu?.canManageLocally
-                      ? 'Sẵn sàng bật GPU tích hợp ngay trong app (không cần tải tệp rời)'
+                      ? embeddedGpu.autoEnabled === false
+                        ? 'GPU đang tạm tắt (bấm "Bật lại GPU ngay" để tự bật trở lại mỗi khi mở app)'
+                        : 'Đang chuẩn bị tự động bật GPU tích hợp & card rời...'
                       : webGpuInfo?.supported
-                      ? 'Đã bật sẵn WebGPU trình duyệt (Card tích hợp & Card rời)'
+                      ? 'Đã tự động bật WebGPU trình duyệt (Card tích hợp & Card rời)'
                       : 'Đang dùng tăng tốc WASM SIMD tích hợp'}
                   </span>
                 </div>
@@ -532,8 +532,8 @@ export function SettingsPanel({
                   embeddedGpu?.state !== 'starting' && (
                     <p className="mt-1 text-[11px] text-[#64748B]">
                       {embeddedGpu?.canManageLocally
-                        ? 'Bấm "Kích hoạt GPU trong App" ở góc phải: ứng dụng tự nhận card rời NVIDIA (CUDA) hoặc card tích hợp Intel/AMD (DirectML) và tự chạy ngầm các lần sau.'
-                        : 'Bản web đang tự động tăng tốc bằng WebGPU của trình duyệt. Khi dùng bản phần mềm Windows (.exe) hoặc chạy trên máy, GPU CUDA/DirectML sẽ tích hợp bật 1 chạm ngay tại đây.'}
+                        ? 'Ứng dụng luôn tự động nhận diện và kích hoạt card rời NVIDIA (CUDA) hoặc card tích hợp Intel/AMD (DirectML) ngay khi mở app, không cần thao tác thủ công.'
+                        : 'Bản web đã tự động bật WebGPU của trình duyệt. Khi chạy bản phần mềm Windows (.exe), GPU phần cứng CUDA/DirectML cũng sẽ tự động cài và tự bật ngầm ngay khi mở app.'}
                     </p>
                   )}
               </div>

@@ -74,6 +74,7 @@ import {
   extractCleanCloneReferenceWav,
   getEmbeddedGpuStatus,
   getLocalGpuConfig,
+  isTtsCancelledError,
   prewarmClonedVoiceOnServer,
   resolveOfflineVoiceId,
   startEmbeddedGpu,
@@ -213,6 +214,10 @@ export default function App() {
     }
   });
   const [voiceFormMode, setVoiceFormMode] = useState<'none' | 'clone' | 'quick'>('none');
+  const [showClonedLibrary, setShowClonedLibrary] = useState(false);
+  const [cloneDoneNotice, setCloneDoneNotice] = useState('');
+  const ttsSessionRef = useRef<number>(0);
+  const userPausedTtsRef = useRef<boolean>(false);
   const [tuningVoiceId, setTuningVoiceId] = useState<string | null>(null);
   const [enrollName, setEnrollName] = useState('');
   const [enrollGender, setEnrollGender] = useState<'Nam' | 'Nữ'>('Nam');
@@ -363,6 +368,10 @@ export default function App() {
       const m = String(now.getMonth() + 1).padStart(2, '0');
       const d = String(now.getDate()).padStart(2, '0');
       const todayIso = `${y}-${m}-${d}`;
+      const todayMonthKey = `${y}-${m}`;
+      const firstOfMonth = new Date(y, now.getMonth(), 1);
+      const firstMonOffset = (firstOfMonth.getDay() + 6) % 7;
+      const todayWeekOfMonth = Math.floor((firstMonOffset + now.getDate() - 1) / 7) + 1;
       const todayCode = dayMap[now.getDay()];
       const nowMinutes = now.getHours() * 60 + now.getMinutes();
 
@@ -370,6 +379,10 @@ export default function App() {
         if (!item.enabled) continue;
         const matchesToday = item.specificDate
           ? item.specificDate === todayIso
+          : item.targetMonth && item.targetWeekOfMonth
+          ? item.targetMonth === todayMonthKey &&
+            item.targetWeekOfMonth === todayWeekOfMonth &&
+            item.days.includes(todayCode)
           : item.days.includes(todayCode);
         if (!matchesToday) continue;
 
@@ -444,17 +457,51 @@ export default function App() {
 
   const activeOfflineVoiceSpec = OFFLINE_VOICE_SPECS[activeOfflineVoiceId];
 
-  // Khởi động ngầm bộ giọng đọc Web Worker ngay khi vào Mục 1 hoặc Phòng thu để chạy siêu nhanh
+  // Tự động khởi động ngầm bộ tăng tốc WebGPU trình duyệt ngay khi mở ứng dụng
   useEffect(() => {
-    if (activeView === 'tts' || activeView === 'studio') {
-      warmupInAppVoiceEngine(activeOfflineVoiceId);
-    }
-  }, [activeView, activeOfflineVoiceId]);
+    warmupInAppVoiceEngine(activeOfflineVoiceId);
+  }, [activeOfflineVoiceId]);
 
   const [appGpuStatus, setAppGpuStatus] = useState<EmbeddedGpuEngineStatus | null>(null);
   const [appGpuExternalReady, setAppGpuExternalReady] = useState<string>('');
 
-  // Làm ấm trước mẫu giọng thật vào RAM máy chủ & kiểm tra trạng thái GPU tích hợp ngay khi chọn giọng nhân bản
+  // Tự động kết nối & bật GPU phần cứng (Card tích hợp + Card rời) ngay khi mở app — không cần bấm thủ công
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const st = await getEmbeddedGpuStatus();
+        if (cancelled) return;
+        if (st) {
+          setAppGpuStatus(st);
+          if (st.ready && st.activeGpuName) {
+            setAppGpuExternalReady(st.activeGpuName);
+          } else if (st.canManageLocally && st.autoEnabled !== false && st.state === 'idle') {
+            const cfg = getLocalGpuConfig();
+            const started = await startEmbeddedGpu(cfg.gpuMode, false);
+            if (!cancelled && started) {
+              setAppGpuStatus(started);
+            }
+          }
+        }
+      } catch {
+        // Bỏ qua lỗi mạng tạm thời
+      }
+      try {
+        const h = await checkLocalGpuEngine({ force: false });
+        if (!cancelled && h.reachable && h.ready) {
+          setAppGpuExternalReady(h.gpuName);
+        }
+      } catch {
+        // Bỏ qua
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Làm ấm trước mẫu giọng thật vào RAM máy chủ & cập nhật trạng thái GPU khi chọn giọng nhân bản
   useEffect(() => {
     if (selectedClonedVoice) {
       prewarmClonedVoiceOnServer(selectedClonedVoice);
@@ -805,6 +852,8 @@ export default function App() {
       setEnrollPreviewUrl(null);
       setEnrollFileName('');
       setVoiceFormMode('none');
+      setShowClonedLibrary(false);
+      setCloneDoneNotice(`Đã nhân bản xong giọng "${newProfile.name}" và tự chọn sẵn bên dưới.`);
     } catch (err) {
       setEnrollError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -874,6 +923,7 @@ export default function App() {
     setTtsVoice(`clone:${newProfile.id}`);
     setEnrollName('');
     setVoiceFormMode('none');
+    setShowClonedLibrary(false);
   };
 
   const enqueueAudioForBroadcast = (
@@ -895,6 +945,26 @@ export default function App() {
       },
       ...prev,
     ]);
+  };
+
+  const handleStopOrPauseTts = (resetToStart = false) => {
+    ttsSessionRef.current += 1;
+    userPausedTtsRef.current = true;
+    cancelActiveTtsSynthesis();
+    stopStreamingPlayback();
+    if (audioRef.current) {
+      audioRef.current.pause();
+      if (resetToStart) {
+        audioRef.current.currentTime = 0;
+      }
+    }
+    if (resetToStart) {
+      setAudioTime(0);
+    }
+    setIsPlaying(false);
+    setIsGeneratingTts(false);
+    setTtsProgress(null);
+    setSpeakingSentenceInfo(null);
   };
 
   const handleGenerateTts = async (textOverride?: string, profileOverride?: ClonedVoiceProfile | null) => {
@@ -922,11 +992,17 @@ export default function App() {
     const effectiveSpec = OFFLINE_VOICE_SPECS[effectiveVoiceId];
 
     // Dừng mọi luồng phát đang chạy trước khi tạo mới
+    const mySessionId = ++ttsSessionRef.current;
+    userPausedTtsRef.current = false;
+    cancelActiveTtsSynthesis();
     if (audioRef.current) {
       audioRef.current.pause();
       setIsPlaying(false);
     }
     stopStreamingPlayback();
+
+    const isStaleOrStopped = () =>
+      mySessionId !== ttsSessionRef.current || userPausedTtsRef.current;
 
     setTtsError('');
     setSpeakingSentenceInfo(null);
@@ -947,28 +1023,41 @@ export default function App() {
         pitchSemitones: ttsPitch,
         qualityMode: ttsQualityMode,
         streamPlayback: useStreaming,
-        onProgress: (p) => setTtsProgress(p),
-        onSpeakingSentence: (info) => setSpeakingSentenceInfo(info),
+        onProgress: (p) => {
+          if (!isStaleOrStopped()) setTtsProgress(p);
+        },
+        onSpeakingSentence: (info) => {
+          if (!isStaleOrStopped()) setSpeakingSentenceInfo(info);
+        },
         onPartialAudio: (partial) => {
+          if (isStaleOrStopped()) return;
           setLastFirstChunkMs((prev) => (prev === null ? partial.elapsedMs : prev));
           const currentlyPlaying = Boolean(audioRef.current && !audioRef.current.paused);
-          // Nếu người dùng chưa bấm phát, nạp ngay đoạn đã xong để có thể bấm Nghe sau 3–4s mà không chờ hết bài!
+          // Nếu người dùng chưa bấm phát và chưa tạm dừng, nạp ngay đoạn đã xong để có thể nghe sớm
           if (!currentlyPlaying) {
             setAudioUrl(partial.dataUrl);
             setAudioTitle(`${baseTitle} — Đã sẵn sàng ${partial.completedChunks}/${partial.totalChunks} đoạn`);
             setAudioTime(0);
-            if (streamPlaybackEnabled && !didAutoStartStreaming) {
+            if (streamPlaybackEnabled && !didAutoStartStreaming && !isStaleOrStopped()) {
               didAutoStartStreaming = true;
               setTimeout(() => {
+                if (isStaleOrStopped()) return;
                 if (audioRef.current) {
                   audioRef.current.currentTime = 0;
-                  audioRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
+                  audioRef.current.play().then(() => {
+                    if (!isStaleOrStopped()) setIsPlaying(true);
+                    else audioRef.current?.pause();
+                  }).catch(() => {});
                 }
               }, 80);
             }
           }
         },
       });
+
+      if (isStaleOrStopped()) {
+        return;
+      }
 
       setLastTtsElapsedMs(result.elapsedMs);
       setLastFirstChunkMs(result.firstChunkMs ?? null);
@@ -1010,21 +1099,29 @@ export default function App() {
         );
       }
 
-      // KHÔNG mặc định tự phát sau khi chuyển xong — chỉ tự phát khi người dùng chủ động bật "Tự động phát" hoặc đang nghe dở đoạn đầu
-      if (wasPlayingPartial) {
+      // Chỉ tiếp tục phát khi người dùng chưa bấm Tạm dừng / Dừng
+      if (wasPlayingPartial && !isStaleOrStopped()) {
         setTimeout(() => {
+          if (isStaleOrStopped()) return;
           stopStreamingPlayback();
           if (audioRef.current) {
             audioRef.current.currentTime = resumeAtSec;
-            audioRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
+            audioRef.current.play().then(() => {
+              if (!isStaleOrStopped()) setIsPlaying(true);
+              else audioRef.current?.pause();
+            }).catch(() => {});
           }
         }, 90);
-      } else if (streamPlaybackEnabled) {
+      } else if (streamPlaybackEnabled && !isStaleOrStopped()) {
         setTimeout(() => {
+          if (isStaleOrStopped()) return;
           stopStreamingPlayback();
           if (audioRef.current) {
             audioRef.current.currentTime = 0;
-            audioRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
+            audioRef.current.play().then(() => {
+              if (!isStaleOrStopped()) setIsPlaying(true);
+              else audioRef.current?.pause();
+            }).catch(() => {});
           }
         }, 120);
       } else {
@@ -1038,13 +1135,21 @@ export default function App() {
         }, 60);
       }
     } catch (err) {
+      if (isTtsCancelledError(err) || mySessionId !== ttsSessionRef.current) {
+        // Người dùng đã bấm Tạm dừng / Dừng -> dừng hẳn, không báo lỗi và không chạy tiếp
+        return;
+      }
       setTtsError(err instanceof Error ? err.message : String(err));
     } finally {
-      setIsGeneratingTts(false);
-      setTimeout(() => {
-        setTtsProgress(null);
-        setSpeakingSentenceInfo(null);
-      }, 1200);
+      if (mySessionId === ttsSessionRef.current) {
+        setIsGeneratingTts(false);
+        setTimeout(() => {
+          if (mySessionId === ttsSessionRef.current) {
+            setTtsProgress(null);
+            setSpeakingSentenceInfo(null);
+          }
+        }, 1200);
+      }
     }
   };
 
@@ -1504,12 +1609,12 @@ export default function App() {
       subtitle: 'Phát trực tiếp các tệp đã biên tập hoặc tiếp sóng các kênh Radio',
     },
     archive: {
-      title: '04. Quản lý tin truyền thanh',
-      subtitle: 'Lưu trữ, tìm kiếm bản tin Word (.docx/.doc) và tệp âm thanh đã hoàn thiện',
+      title: '04. Quản lý văn bản & file âm thanh',
+      subtitle: 'Lưu tên văn bản kèm file đính kèm và quản lý các tệp âm thanh đã hoàn thiện',
     },
     schedule: {
       title: '05. Lịch phát tin truyền thanh',
-      subtitle: 'Quản lý khung giờ theo tuần, theo tháng và bật chuông nhắc phát sóng',
+      subtitle: 'Lịch phát tin theo từng tuần trong tháng và bật chuông nhắc phát sóng',
     },
     settings: {
       title: '06. Cài đặt hệ thống',
@@ -1657,26 +1762,50 @@ export default function App() {
                         {/* CHỨC NĂNG 1: CHUYỂN VĂN BẢN THÀNH GIỌNG NÓI & NHÂN BẢN GIỌNG (TÍCH HỢP SẴN TRONG APP · OFFLINE 100%) */}
                         {activeView === 'tts' && (
                           <div className="space-y-5">
-                            {/* NHÂN BẢN GIỌNG NÓI & KHO GIỌNG RIÊNG — ĐẶT NGAY ĐẦU TRANG */}
-                            <section className="bg-white border border-[#E6E1D8] rounded-2xl p-5 space-y-4">
+                            {/* NHÂN BẢN GIỌNG NÓI — MỞ KHI CẦN, NHÂN BẢN XONG TỰ ĐỘNG ẨN GỌN */}
+                            <section className="bg-white border border-[#E6E1D8] rounded-2xl p-4 sm:p-5 space-y-4">
                               <div className="flex flex-wrap items-center justify-between gap-3">
                                 <div className="space-y-0.5">
                                   <h2 className="text-sm font-bold text-[#1F1A17] flex items-center gap-2">
                                     <Waves className="w-4 h-4 text-[#A61B24]" />
-                                    <span>Nhân bản giọng nói &amp; Kho giọng riêng ({clonedVoices.length} giọng đã tạo)</span>
+                                    <span>Nhân bản giọng nói</span>
+                                    {clonedVoices.length > 0 && (
+                                      <span className="text-xs font-medium text-[#6B615A] tabular-nums">
+                                        · {clonedVoices.length} giọng riêng
+                                      </span>
+                                    )}
                                   </h2>
-                                  <p className="text-xs text-[#6B615A]">
-                                    Ghi âm trực tiếp hoặc tải lên file giọng thật 5–8 giây rõ nét (nơi yên tĩnh, ít tiếng quạt) — AI khóa nguyên bản cao độ, ngữ điệu và màu giọng thật của chính bạn (100% miễn phí).
-                                  </p>
+                                  {cloneDoneNotice && voiceFormMode === 'none' && !showClonedLibrary ? (
+                                    <p className="text-xs font-semibold text-[#116B55]">{cloneDoneNotice}</p>
+                                  ) : (
+                                    <p className="text-xs text-[#6B615A]">
+                                      Bấm để mở khung nhân bản giọng thật — hoàn tất sẽ tự động ẩn gọn và chọn sẵn giọng mới.
+                                    </p>
+                                  )}
                                 </div>
                                 <div className="flex flex-wrap items-center gap-2">
+                                  {clonedVoices.length > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setShowClonedLibrary((v) => !v);
+                                        if (voiceFormMode !== 'none') setVoiceFormMode('none');
+                                      }}
+                                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#DFD8CC] bg-[#FAF8F4] hover:bg-[#F2EFE8] text-[#1F1A17] text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap"
+                                    >
+                                      <span>{showClonedLibrary ? 'Ẩn kho giọng' : `Kho giọng riêng (${clonedVoices.length})`}</span>
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
-                                    onClick={() => setVoiceFormMode((m) => (m === 'clone' ? 'none' : 'clone'))}
-                                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#A61B24] hover:bg-[#8C151D] text-white text-xs font-bold shadow-sm cursor-pointer transition-colors"
+                                    onClick={() => {
+                                      setCloneDoneNotice('');
+                                      setVoiceFormMode((m) => (m === 'clone' ? 'none' : 'clone'));
+                                    }}
+                                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#A61B24] hover:bg-[#8C151D] text-white text-xs font-bold shadow-sm cursor-pointer transition-colors whitespace-nowrap"
                                   >
                                     <UserPlus className="w-4 h-4 text-[#F8DC7C]" />
-                                    <span>{voiceFormMode === 'clone' ? 'Đóng nhân bản giọng' : 'Nhân bản giọng nói của tôi'}</span>
+                                    <span>{voiceFormMode === 'clone' ? 'Ẩn khung nhân bản' : 'Nhân bản giọng nói của tôi'}</span>
                                   </button>
                                 </div>
                               </div>
@@ -1921,7 +2050,7 @@ export default function App() {
                                 </motion.div>
                               )}
 
-                              {clonedVoices.length > 0 && (
+                              {showClonedLibrary && clonedVoices.length > 0 && (
                                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
                                   {clonedVoices.map((cv) => {
                                     const isSelected = ttsVoice === `clone:${cv.id}`;
@@ -2289,32 +2418,36 @@ export default function App() {
                                     <div className="pt-1 border-t border-[#EADBB8]/70 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#5C534D]">
                                       {appGpuStatus?.ready || appGpuExternalReady ? (
                                         <span className="font-semibold text-[#059669]">
-                                          Đang tăng tốc trực tiếp bằng GPU: {appGpuStatus?.activeGpuName || appGpuExternalReady}
+                                          GPU đã tự động bật: {appGpuStatus?.activeGpuName || appGpuExternalReady}
                                         </span>
                                       ) : appGpuStatus?.state === 'installing' || appGpuStatus?.state === 'starting' ? (
                                         <span className="font-semibold text-[#B45309]">
-                                          {appGpuStatus.phaseMessage} ({appGpuStatus.progressPercent}%)
+                                          Đang tự động bật GPU: {appGpuStatus.phaseMessage} ({appGpuStatus.progressPercent}%)
                                         </span>
                                       ) : appGpuStatus?.canManageLocally ? (
                                         <>
-                                          <span>Tăng tốc nhân bản siêu tốc (~0.5–2s/câu) bằng GPU tích hợp / card rời:</span>
+                                          <span>
+                                            {appGpuStatus.state === 'error'
+                                              ? `Tự động bật GPU gặp lỗi: ${appGpuStatus.error || 'Chưa khởi chạy được.'}`
+                                              : 'GPU đang tắt theo tùy chọn trước đó — bấm để bật lại:'}
+                                          </span>
                                           <button
                                             type="button"
                                             onClick={handleQuickEnableInAppGpu}
                                             className="px-2.5 py-1 rounded-lg bg-[#059669] hover:bg-[#047857] text-white font-bold cursor-pointer"
                                           >
-                                            Bật GPU trong App
+                                            Bật lại GPU
                                           </button>
                                         </>
                                       ) : (
                                         <>
-                                          <span>GPU tích hợp sẵn hoạt động tự động trong bản phần mềm máy tính (.exe) hoặc qua cầu nối:</span>
+                                          <span>Đã tự động bật WebGPU trình duyệt · Bản phần mềm Windows (.exe) tự bật cả GPU rời &amp; tích hợp:</span>
                                           <button
                                             type="button"
                                             onClick={() => setActiveView('settings')}
                                             className="font-bold text-[#059669] hover:text-[#047857] underline cursor-pointer"
                                           >
-                                            Mở cài đặt GPU
+                                            Xem cấu hình GPU
                                           </button>
                                         </>
                                       )}
@@ -2456,16 +2589,11 @@ export default function App() {
                                   {isGeneratingTts && (
                                     <button
                                       type="button"
-                                      onClick={() => {
-                                        cancelActiveTtsSynthesis();
-                                        stopStreamingPlayback();
-                                        setIsGeneratingTts(false);
-                                        setTtsProgress(null);
-                                        setSpeakingSentenceInfo(null);
-                                      }}
-                                      className="px-3.5 py-3 rounded-xl border border-[#E5C5C3] bg-[#FEF2F2] text-[#B42318] hover:bg-[#FEE2E2] text-xs font-bold cursor-pointer whitespace-nowrap"
+                                      onClick={() => handleStopOrPauseTts(false)}
+                                      className="inline-flex items-center gap-1.5 px-3.5 py-3 rounded-xl border border-[#E5C5C3] bg-[#FEF2F2] text-[#B42318] hover:bg-[#FEE2E2] text-xs font-bold cursor-pointer whitespace-nowrap"
                                     >
-                                      Dừng
+                                      <Pause className="w-3.5 h-3.5" />
+                                      <span>Tạm dừng</span>
                                     </button>
                                   )}
                                 </div>
@@ -2477,7 +2605,7 @@ export default function App() {
                                         <div className="font-semibold text-[#FCE59A] truncate">{audioTitle}</div>
                                         {lastTtsElapsedMs !== null && (
                                           <div className="text-[10px] text-[#CBBFAD] tabular-nums">
-                                            Hoàn thành trong {(lastTtsElapsedMs / 1000).toFixed(1)}s · {isPlaying ? 'Đang phát' : 'Đã sẵn sàng — bấm Nghe thử để phát'}
+                                            Hoàn thành trong {(lastTtsElapsedMs / 1000).toFixed(1)}s · {isPlaying ? 'Đang phát' : 'Đã dừng — bấm Nghe thử để phát'}
                                           </div>
                                         )}
                                       </div>
@@ -2503,6 +2631,7 @@ export default function App() {
                                       <button
                                         type="button"
                                         onClick={() => {
+                                          userPausedTtsRef.current = false;
                                           stopStreamingPlayback();
                                           const el = audioRef.current;
                                           if (!el) return;
@@ -2519,12 +2648,8 @@ export default function App() {
                                       </button>
                                       <button
                                         type="button"
-                                        disabled={!isPlaying}
-                                        onClick={() => {
-                                          stopStreamingPlayback();
-                                          audioRef.current?.pause();
-                                          setIsPlaying(false);
-                                        }}
+                                        disabled={!isPlaying && !isGeneratingTts}
+                                        onClick={() => handleStopOrPauseTts(false)}
                                         className="inline-flex items-center justify-center gap-1.5 py-2 rounded-lg bg-white/12 hover:bg-white/20 text-white text-xs font-semibold disabled:opacity-40 cursor-pointer"
                                       >
                                         <Pause className="w-3.5 h-3.5" />
@@ -2532,15 +2657,7 @@ export default function App() {
                                       </button>
                                       <button
                                         type="button"
-                                        onClick={() => {
-                                          stopStreamingPlayback();
-                                          if (audioRef.current) {
-                                            audioRef.current.pause();
-                                            audioRef.current.currentTime = 0;
-                                          }
-                                          setAudioTime(0);
-                                          setIsPlaying(false);
-                                        }}
+                                        onClick={() => handleStopOrPauseTts(true)}
                                         className="inline-flex items-center justify-center gap-1.5 py-2 rounded-lg bg-[#A61B24]/80 hover:bg-[#A61B24] text-white text-xs font-semibold cursor-pointer"
                                       >
                                         <Square className="w-3.5 h-3.5" />

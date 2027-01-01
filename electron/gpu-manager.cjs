@@ -209,6 +209,33 @@ async function findSystemPython() {
           { bin: 'python', prefixArgs: [] },
         ];
 
+  // Trên Windows, tự quét thêm các thư mục cài Python phổ biến phòng khi người dùng quên tích "Add Python to PATH"
+  if (process.platform === 'win32') {
+    const localApp = process.env.LOCALAPPDATA || '';
+    const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    const extraRoots = [
+      localApp ? path.join(localApp, 'Programs', 'Python') : '',
+      programFiles,
+      'C:\\',
+    ].filter(Boolean);
+    for (const root of extraRoots) {
+      try {
+        if (!fs.existsSync(root)) continue;
+        const entries = fs.readdirSync(root, { withFileTypes: true });
+        for (const ent of entries) {
+          if (ent.isDirectory() && /^Python3\d+$/i.test(ent.name)) {
+            const exePath = path.join(root, ent.name, 'python.exe');
+            if (fs.existsSync(exePath)) {
+              candidates.push({ bin: exePath, prefixArgs: [] });
+            }
+          }
+        }
+      } catch {
+        // ignore permission errors
+      }
+    }
+  }
+
   for (const cand of candidates) {
     const out = await execFileText(cand.bin, [...cand.prefixArgs, '--version'], 2500);
     const match = out.match(/Python\s+(\d+)\.(\d+)/i);
@@ -270,6 +297,8 @@ function createEmbeddedGpuManager(options = {}) {
 
   const venvDir = path.join(workDir, '.venv_gpu');
   const modeFile = path.join(workDir, '.gpu_installed_mode');
+  const autoFlagFile = path.join(workDir, '.gpu_auto_enabled');
+  const prefModeFile = path.join(workDir, '.gpu_mode_pref');
   const installedScriptPath = path.join(workDir, 'gpu_voice_server.py');
 
   function getVenvPythonPath() {
@@ -278,12 +307,55 @@ function createEmbeddedGpuManager(options = {}) {
       : path.join(venvDir, 'bin', 'python');
   }
 
+  function readAutoEnabled() {
+    try {
+      if (fs.existsSync(autoFlagFile)) {
+        return fs.readFileSync(autoFlagFile, 'utf8').trim() !== '0';
+      }
+    } catch {
+      // ignore
+    }
+    return true; // Mặc định LUÔN TỰ BẬT GPU ngay khi mở app!
+  }
+
+  function writeAutoEnabled(val) {
+    try {
+      fs.mkdirSync(workDir, { recursive: true });
+      fs.writeFileSync(autoFlagFile, val ? '1' : '0', 'utf8');
+    } catch {
+      // ignore
+    }
+  }
+
+  function readSavedGpuMode() {
+    try {
+      if (fs.existsSync(prefModeFile)) {
+        const m = fs.readFileSync(prefModeFile, 'utf8').trim().toLowerCase();
+        if (['auto', 'discrete', 'integrated', 'cpu'].includes(m)) return m;
+      }
+    } catch {
+      // ignore
+    }
+    return 'auto';
+  }
+
+  function writeSavedGpuMode(mode) {
+    try {
+      fs.mkdirSync(workDir, { recursive: true });
+      fs.writeFileSync(prefModeFile, String(mode || 'auto'), 'utf8');
+    } catch {
+      // ignore
+    }
+  }
+
   let childProc = null;
   let state = 'idle'; // idle | installing | starting | ready | error
-  let phaseMessage = 'Chưa bật bộ tăng tốc GPU tích hợp';
+  let phaseMessage = canManageLocally
+    ? 'Đang chuẩn bị tự động bật GPU máy tính...'
+    : 'Đã bật sẵn WebGPU trình duyệt';
   let progressPercent = 0;
   let lastError = '';
-  let currentGpuMode = 'auto';
+  let currentGpuMode = readSavedGpuMode();
   let detectedGpus = [];
   let activeGpuName = '';
   let activeBackend = '';
@@ -349,7 +421,10 @@ function createEmbeddedGpuManager(options = {}) {
     return null;
   }
 
-  function stopProcess() {
+  function stopProcess(userDisabled = false) {
+    if (userDisabled) {
+      writeAutoEnabled(false);
+    }
     if (childProc) {
       try {
         childProc.kill();
@@ -540,6 +615,8 @@ function createEmbeddedGpuManager(options = {}) {
     }
     const requestedMode = String(opts.gpuMode || currentGpuMode || 'auto').toLowerCase();
     const forceRestart = Boolean(opts.forceRestart || (requestedMode !== currentGpuMode && state === 'ready'));
+    writeAutoEnabled(true);
+    writeSavedGpuMode(requestedMode);
 
     if (!forceRestart) {
       const live = await probeLiveHealth();
@@ -556,7 +633,7 @@ function createEmbeddedGpuManager(options = {}) {
     startPromise = (async () => {
       try {
         if (forceRestart && childProc) {
-          stopProcess();
+          stopProcess(false);
           await new Promise((r) => setTimeout(r, 350));
         }
         await installIfNeeded(requestedMode);
@@ -576,9 +653,15 @@ function createEmbeddedGpuManager(options = {}) {
     return startPromise;
   }
 
-  function autoStartIfInstalled() {
-    if (!canManageLocally || !isInstalled()) return;
+  // TỰ ĐỘNG BẬT GPU NGAY KHI MỞ APP (kể cả lần chạy đầu tiên — tự cài ngầm & khởi chạy luôn không cần bấm!)
+  function autoEnableAndStart() {
+    if (!canManageLocally) return;
+    if (!readAutoEnabled()) return;
     setupAndStart({ gpuMode: currentGpuMode }).catch(() => {});
+  }
+
+  function autoStartIfInstalled() {
+    autoEnableAndStart();
   }
 
   async function getStatus() {
@@ -589,6 +672,7 @@ function createEmbeddedGpuManager(options = {}) {
       canManageLocally,
       isElectron,
       installed: canManageLocally ? isInstalled() : false,
+      autoEnabled: canManageLocally ? readAutoEnabled() : true,
       state,
       ready: state === 'ready',
       phaseMessage,
@@ -638,6 +722,7 @@ function createEmbeddedGpuManager(options = {}) {
   return {
     getStatus,
     setupAndStart,
+    autoEnableAndStart,
     autoStartIfInstalled,
     stop: stopProcess,
     isReady: () => state === 'ready',

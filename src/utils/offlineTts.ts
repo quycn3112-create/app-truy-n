@@ -318,13 +318,47 @@ export function warmupInAppVoiceEngine(voiceId?: string): void {
   }
 }
 
+export const TTS_CANCELLED_ERROR_NAME = 'TtsSynthesisCancelledError';
+
+export function createTtsCancelledError(): Error {
+  const err = new Error('Đã dừng chuyển văn bản thành giọng nói.');
+  err.name = TTS_CANCELLED_ERROR_NAME;
+  return err;
+}
+
+export function isTtsCancelledError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: string }).name === TTS_CANCELLED_ERROR_NAME);
+}
+
+let activeSynthesisGeneration = 0;
+let activeSynthesisAbortController: AbortController | null = null;
+
 export function cancelActiveTtsSynthesis(requestId?: number): void {
-  if (!sharedWorker) return;
-  if (requestId !== undefined) {
-    sharedWorker.postMessage({ type: 'cancel', requestId });
-  } else {
-    for (const id of activeRequests.keys()) {
-      sharedWorker.postMessage({ type: 'cancel', requestId: id });
+  activeSynthesisGeneration += 1;
+  if (activeSynthesisAbortController) {
+    try {
+      activeSynthesisAbortController.abort();
+    } catch {
+      // ignore
+    }
+    activeSynthesisAbortController = null;
+  }
+  stopStreamingPlayback();
+
+  if (sharedWorker) {
+    if (requestId !== undefined) {
+      sharedWorker.postMessage({ type: 'cancel', requestId });
+      const pending = activeRequests.get(requestId);
+      if (pending) {
+        activeRequests.delete(requestId);
+        pending.onError(createTtsCancelledError());
+      }
+    } else {
+      for (const [id, pending] of activeRequests.entries()) {
+        sharedWorker.postMessage({ type: 'cancel', requestId: id });
+        activeRequests.delete(id);
+        pending.onError(createTtsCancelledError());
+      }
     }
   }
 }
@@ -1821,6 +1855,7 @@ export interface EmbeddedGpuEngineStatus {
   canManageLocally: boolean;
   isElectron: boolean;
   installed: boolean;
+  autoEnabled?: boolean;
   state: 'idle' | 'installing' | 'starting' | 'ready' | 'error';
   ready: boolean;
   phaseMessage: string;
@@ -2162,7 +2197,15 @@ async function trySynthesizeStudioNeuralApi(params: {
   onSpeakingSentence?: (info: { index: number; total: number; text: string }) => void;
   onPartialAudio?: (partial: PartialTtsAudioInfo) => void;
   startedAt: number;
+  abortSignal?: AbortSignal;
+  isCancelled?: () => boolean;
 }): Promise<OfflineTtsResult | null> {
+  const checkCancelled = () => {
+    if (params.isCancelled?.() || params.abortSignal?.aborted) {
+      throw createTtsCancelledError();
+    }
+  };
+  checkCancelled();
   // Chuẩn bị mẫu giọng thật (referenceAudioBase64) nếu người dùng đang chọn giọng nhân bản của mình
   let refAudioBase64 = params.clonedProfile?.referenceAudioBase64 || '';
   let refAudioMime = params.clonedProfile?.referenceAudioMime || 'audio/wav';
@@ -2229,6 +2272,7 @@ async function trySynthesizeStudioNeuralApi(params: {
   let lastEmittedPrefix = 0;
 
   const tryEmitPartialPrefix = () => {
+    if (params.isCancelled?.() || params.abortSignal?.aborted) return;
     if (!params.onPartialAudio || textChunks.length <= 1) return;
     let prefixLen = 0;
     while (prefixLen < textChunks.length && chunkResults[prefixLen]) {
@@ -2300,6 +2344,7 @@ async function trySynthesizeStudioNeuralApi(params: {
   let useLocalGpuThisRun = Boolean(activeLocalGpu);
 
   const fetchOneChunk = async (idx: number): Promise<NeuralChunkItem> => {
+    checkCancelled();
     const chunkText = textChunks[idx];
     let chunkData: {
       audioBase64?: string;
@@ -2317,7 +2362,10 @@ async function trySynthesizeStudioNeuralApi(params: {
     if (useLocalGpuThisRun) {
       let forceLocalFullRef = false;
       for (let attempt = 0; attempt < 2; attempt++) {
+        checkCancelled();
         const controller = new AbortController();
+        const onOuterAbort = () => controller.abort();
+        params.abortSignal?.addEventListener('abort', onOuterAbort, { once: true });
         const timeout = window.setTimeout(() => controller.abort(), 30000);
         try {
           const cachedLocalRefId =
@@ -2341,6 +2389,7 @@ async function trySynthesizeStudioNeuralApi(params: {
             }),
             signal: controller.signal,
           });
+          checkCancelled();
           if (resp.status === 409 && hasRealCloneSample && cachedLocalRefId) {
             if (refCacheKey) localGpuRefIds.delete(refCacheKey);
             forceLocalFullRef = true;
@@ -2357,6 +2406,7 @@ async function trySynthesizeStudioNeuralApi(params: {
               speedApplied?: boolean;
               refId?: string;
             };
+            checkCancelled();
             if (parsed?.audioBase64) {
               if (parsed.refId && refCacheKey) {
                 localGpuRefIds.set(refCacheKey, parsed.refId);
@@ -2369,12 +2419,16 @@ async function trySynthesizeStudioNeuralApi(params: {
           useLocalGpuThisRun = false;
           cachedLocalGpuHealth = null;
           break;
-        } catch {
+        } catch (err) {
+          if (isTtsCancelledError(err) || params.isCancelled?.() || params.abortSignal?.aborted) {
+            throw createTtsCancelledError();
+          }
           useLocalGpuThisRun = false;
           cachedLocalGpuHealth = null;
           break;
         } finally {
           window.clearTimeout(timeout);
+          params.abortSignal?.removeEventListener('abort', onOuterAbort);
         }
       }
     }
@@ -2388,7 +2442,10 @@ async function trySynthesizeStudioNeuralApi(params: {
       let forceSendFullRef = false;
 
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        checkCancelled();
         const controller = new AbortController();
+        const onOuterAbort = () => controller.abort();
+        params.abortSignal?.addEventListener('abort', onOuterAbort, { once: true });
         const timeout = window.setTimeout(() => controller.abort(), reqTimeoutMs);
         try {
           const cachedRefId =
@@ -2413,6 +2470,7 @@ async function trySynthesizeStudioNeuralApi(params: {
             }),
             signal: controller.signal,
           });
+          checkCancelled();
 
           if (resp.status === 409 && hasRealCloneSample && cachedRefId) {
             // Máy chủ vừa khởi động lại -> xóa refId cũ và gửi lại mẫu đầy đủ ngay lập tức
@@ -2441,6 +2499,7 @@ async function trySynthesizeStudioNeuralApi(params: {
             speedApplied?: boolean;
             refId?: string;
           };
+          checkCancelled();
           if (!parsed?.audioBase64) {
             throw new Error('Không nhận được âm thanh từ máy chủ giọng đọc.');
           }
@@ -2450,6 +2509,9 @@ async function trySynthesizeStudioNeuralApi(params: {
           chunkData = parsed;
           break;
         } catch (err) {
+          if (isTtsCancelledError(err) || params.isCancelled?.() || params.abortSignal?.aborted) {
+            throw createTtsCancelledError();
+          }
           lastChunkErr =
             err instanceof Error
               ? err.name === 'AbortError'
@@ -2458,13 +2520,16 @@ async function trySynthesizeStudioNeuralApi(params: {
               : new Error(String(err));
           if (attempt + 1 < maxAttempts) {
             await new Promise((r) => setTimeout(r, 600));
+            checkCancelled();
           }
         } finally {
           window.clearTimeout(timeout);
+          params.abortSignal?.removeEventListener('abort', onOuterAbort);
         }
       }
     }
 
+    checkCancelled();
     if (!chunkData?.audioBase64) {
       throw (
         lastChunkErr ||
@@ -2527,12 +2592,14 @@ async function trySynthesizeStudioNeuralApi(params: {
     let nextIdx = 0;
     const workers = Array.from({ length: concurrency }, async () => {
       while (true) {
+        checkCancelled();
         const myIdx = nextIdx++;
         if (myIdx >= textChunks.length) break;
         await fetchOneChunk(myIdx);
       }
     });
     await Promise.all(workers);
+    checkCancelled();
 
     const finalizedChunks = chunkResults.filter((x): x is NeuralChunkItem => Boolean(x));
     if (finalizedChunks.length !== textChunks.length) {
@@ -2765,6 +2832,9 @@ async function trySynthesizeStudioNeuralApi(params: {
       clonedReal: allClonedReal,
     };
   } catch (err) {
+    if (isTtsCancelledError(err) || params.isCancelled?.() || params.abortSignal?.aborted) {
+      throw createTtsCancelledError();
+    }
     // Với giọng nhân bản thật khi đang có mạng: KHÔNG tráo sang giọng Offline khác — báo rõ để người dùng thử lại!
     if (hasRealCloneSample && isOnline) {
       throw err instanceof Error
@@ -2826,6 +2896,19 @@ export async function synthesizeOfflineNeuralTts(options: {
   const totalPitchSemitones = Math.max(-5, Math.min(5, (options.pitchSemitones ?? 0) + clonePitch));
 
   stopStreamingPlayback();
+  const myGeneration = ++activeSynthesisGeneration;
+  if (activeSynthesisAbortController) {
+    try {
+      activeSynthesisAbortController.abort();
+    } catch {
+      // ignore
+    }
+  }
+  const runAbortController = new AbortController();
+  activeSynthesisAbortController = runAbortController;
+  const isRunCancelled = () =>
+    myGeneration !== activeSynthesisGeneration || runAbortController.signal.aborted;
+
   const streamPlayer = options.streamPlayback ? new StreamingChunkAudioPlayer() : null;
   if (streamPlayer) activeStreamPlayer = streamPlayer;
 
@@ -2842,7 +2925,12 @@ export async function synthesizeOfflineNeuralTts(options: {
     onSpeakingSentence: options.onSpeakingSentence,
     onPartialAudio: options.onPartialAudio,
     startedAt,
+    abortSignal: runAbortController.signal,
+    isCancelled: isRunCancelled,
   });
+  if (isRunCancelled()) {
+    throw createTtsCancelledError();
+  }
   if (studioResult) {
     return studioResult;
   }
@@ -2875,8 +2963,11 @@ export async function synthesizeOfflineNeuralTts(options: {
 
   await new Promise<void>((resolve, reject) => {
     activeRequests.set(requestId, {
-      onProgress: options.onProgress,
+      onProgress: (p) => {
+        if (!isRunCancelled()) options.onProgress?.(p);
+      },
       onChunk: async ({ index, total, text, pcm, sampleRate, pauseMs }) => {
+        if (isRunCancelled()) return;
         if (firstChunkMs === undefined) {
           firstChunkMs = Math.round(performance.now() - startedAt);
         }
@@ -2885,16 +2976,24 @@ export async function synthesizeOfflineNeuralTts(options: {
         renderedSegments[index] = { pcm, pauseSamples };
         totalSamples += pcm.length + pauseSamples;
 
-        if (streamPlayer) {
+        if (streamPlayer && !isRunCancelled()) {
           const masteredChunk = options.clonedProfile
             ? await applyBroadcastMasteringAndCloneDsp(pcm, sampleRate, options.clonedProfile)
             : pcm;
-          streamPlayer.enqueue(masteredChunk, sampleRate, pauseMs, () => {
-            options.onSpeakingSentence?.({ index, total, text });
-          });
+          if (!isRunCancelled()) {
+            streamPlayer.enqueue(masteredChunk, sampleRate, pauseMs, () => {
+              if (!isRunCancelled()) {
+                options.onSpeakingSentence?.({ index, total, text });
+              }
+            });
+          }
         }
       },
       onDone: ({ sampleRate, modelId }) => {
+        if (isRunCancelled()) {
+          reject(createTtsCancelledError());
+          return;
+        }
         finalSampleRate = sampleRate;
         finalModelId = modelId;
         resolve();

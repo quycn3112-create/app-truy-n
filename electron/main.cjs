@@ -420,7 +420,7 @@ function createEmbeddedStaticServer() {
 
         if (pathname === '/api/local-gpu-engine/stop' && req.method === 'POST') {
           const mgr = getGpuManager();
-          mgr.stop();
+          mgr.stop(true);
           const status = await mgr.getStatus();
           const body = JSON.stringify(status);
           res.writeHead(200, {
@@ -686,8 +686,8 @@ if (!gotSingleLock) {
 
   app.whenReady().then(() => {
     warmupBingNeuralToken().catch(() => {});
-    // Nếu GPU tích hợp đã được cài trước đó, tự động bật ngầm ngay khi mở app
-    getGpuManager().autoStartIfInstalled();
+    // TỰ ĐỘNG BẬT GPU NGAY KHI MỞ PHẦN MỀM (tự nhận cả card rời NVIDIA CUDA & card tích hợp Intel/AMD DirectML)
+    getGpuManager().autoEnableAndStart();
     createMainWindow().catch((err) => {
       console.error('Không thể khởi chạy cửa sổ ứng dụng:', err);
       app.quit();
@@ -696,13 +696,13 @@ if (!gotSingleLock) {
 
   app.on('before-quit', () => {
     if (gpuManager) {
-      gpuManager.stop();
+      gpuManager.stop(false);
     }
   });
 
   app.on('window-all-closed', () => {
     if (gpuManager) {
-      gpuManager.stop();
+      gpuManager.stop(false);
     }
     if (localServer) {
       try {

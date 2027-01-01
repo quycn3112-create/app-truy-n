@@ -111,6 +111,8 @@ export interface BroadcastScheduleItem {
   time: string; // HH:mm
   days: ScheduleDayCode[];
   specificDate?: string; // YYYY-MM-DD cho lịch phát ngày cụ thể trong tháng
+  targetMonth?: string; // YYYY-MM cho lịch phát theo tuần cụ thể trong tháng
+  targetWeekOfMonth?: number; // 1..6 (Tuần 1, Tuần 2, Tuần 3, Tuần 4, Tuần 5 trong tháng)
   remindBeforeMin?: number; // Nhắc trước 0 / 5 / 10 / 15 phút
   sourceType: ScheduleSourceType;
   sourceId?: string;
@@ -271,9 +273,13 @@ export interface BulletinRecord {
   checkNotes: string[];
   lengthMode: string;
   createdAt: string;
-  sourceFileType?: 'word' | 'txt' | 'manual';
+  sourceFileType?: 'word' | 'txt' | 'manual' | 'file';
   wordFileName?: string;
   wordFileUrl?: string;
+  attachmentName?: string;
+  attachmentUrl?: string;
+  attachmentSize?: number;
+  attachmentMime?: string;
 }
 
 export interface BroadcastAudioItem {

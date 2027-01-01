@@ -48,8 +48,9 @@ const { createEmbeddedGpuManager } = requireCjs("./electron/gpu-manager.cjs") as
   }) => {
     getStatus: () => Promise<Record<string, unknown>>;
     setupAndStart: (opts?: { gpuMode?: string; forceRestart?: boolean }) => Promise<Record<string, unknown>>;
+    autoEnableAndStart: () => void;
     autoStartIfInstalled: () => void;
-    stop: () => void;
+    stop: (userDisabled?: boolean) => void;
     isReady: () => boolean;
     trySynthesizeViaLocalGpu: (payload: Record<string, unknown>) => Promise<{
       audioBase64: string;
@@ -85,14 +86,14 @@ const embeddedGpuManager = createEmbeddedGpuManager({
   workDir: path.resolve(__dirname, "local-gpu-engine"),
   port: 8787,
 });
-embeddedGpuManager.autoStartIfInstalled();
-process.once("exit", () => embeddedGpuManager.stop());
+embeddedGpuManager.autoEnableAndStart();
+process.once("exit", () => embeddedGpuManager.stop(false));
 process.once("SIGINT", () => {
-  embeddedGpuManager.stop();
+  embeddedGpuManager.stop(false);
   process.exit(0);
 });
 process.once("SIGTERM", () => {
-  embeddedGpuManager.stop();
+  embeddedGpuManager.stop(false);
   process.exit(0);
 });
 
@@ -672,7 +673,7 @@ async function startServer() {
 
   app.post("/api/local-gpu-engine/stop", async (_req, res) => {
     try {
-      embeddedGpuManager.stop();
+      embeddedGpuManager.stop(true);
       const status = await embeddedGpuManager.getStatus();
       res.json(status);
     } catch (err) {

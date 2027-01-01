@@ -13,43 +13,24 @@ import { NavSection, UserAccount } from '../types';
 import { getInitials } from '../utils/authStore';
 
 /**
- * Cờ Đảng Cộng sản Việt Nam (ảnh chuẩn chính thức) & Cờ Tổ quốc Việt Nam (Quốc kỳ chuẩn tỉ lệ 3:2).
+ * Cờ Đảng Cộng sản Việt Nam & Cờ Tổ quốc Việt Nam tung bay (ảnh chính thức do đơn vị cung cấp).
  * Đặt đúng nghi thức: Cờ Đảng bên trái, Cờ Tổ quốc bên phải.
  */
-const PARTY_FLAG_IMAGE = '/assets/aistudio/image_4f989016.png';
+const CEREMONIAL_FLAGS_IMAGE = '/assets/aistudio/ceremonial_flags.png';
 
 function CeremonialFlagsPair() {
   return (
     <div
-      className="flex items-center gap-2 shrink-0 select-none"
+      className="flex items-center shrink-0 select-none"
       aria-label="Cờ Đảng Cộng sản Việt Nam và Cờ Tổ quốc Việt Nam"
       title="Cờ Đảng Cộng sản Việt Nam & Cờ Tổ quốc Việt Nam"
     >
-      {/* 1. Cờ Đảng Cộng sản Việt Nam (đúng chuẩn hình ảnh chính thức) */}
-      <div className="relative w-12 h-8 sm:w-[60px] sm:h-10 rounded-[4px] overflow-hidden shadow-[0_4px_14px_rgba(32,4,6,0.45)] ring-1 ring-[#FFE484]/90 shrink-0 bg-[#EA2027]">
-        <img
-          src={PARTY_FLAG_IMAGE}
-          alt="Cờ Đảng Cộng sản Việt Nam"
-          className="w-full h-full object-cover block"
-          draggable={false}
-        />
-      </div>
-
-      {/* 2. Cờ Tổ quốc Việt Nam (Quốc kỳ chuẩn tỉ lệ 3:2, sao vàng 5 cánh thẳng) */}
-      <svg
-        viewBox="0 0 900 600"
-        className="w-12 h-8 sm:w-[60px] sm:h-10 rounded-[4px] shadow-[0_4px_14px_rgba(32,4,6,0.45)] ring-1 ring-[#FFE484]/90 shrink-0"
-        role="img"
-        aria-label="Cờ Tổ quốc Việt Nam"
-      >
-        {/* Nền đỏ tươi đồng sắc với Cờ Đảng */}
-        <rect width="900" height="600" fill="#EA2027" />
-        {/* Ngôi sao vàng 5 cánh chuẩn (R = 180 = 1/5 chiều dài, cạnh ngang thẳng tuyệt đối) */}
-        <polygon
-          points="450,120 490.41,244.38 621.19,244.38 515.39,321.25 555.80,445.62 450,368.75 344.20,445.62 384.61,321.25 278.81,244.38 409.59,244.38"
-          fill="#FFFF00"
-        />
-      </svg>
+      <img
+        src={CEREMONIAL_FLAGS_IMAGE}
+        alt="Cờ Đảng Cộng sản Việt Nam và Cờ Tổ quốc Việt Nam"
+        className="h-11 sm:h-[54px] w-auto object-contain block drop-shadow-[0_3px_10px_rgba(32,4,6,0.65)] drop-shadow-[0_0_1.5px_rgba(255,228,132,0.75)]"
+        draggable={false}
+      />
     </div>
   );
 }
