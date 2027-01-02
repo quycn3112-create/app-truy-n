@@ -12,6 +12,9 @@ files:
   - electron/gpu-manager.cjs
   - electron/icon.ico
   - local-gpu-engine/gpu_voice_server.py
+  - cit-voice-engine/src/**/*
+  - cit-voice-engine/LICENSE
+  - cit-voice-engine/NOTICE
   - package.json
   - "!node_modules/**/*"
 asar: false

@@ -283,29 +283,40 @@ function createEmbeddedGpuManager(options = {}) {
   const isElectron = Boolean(options.isElectron);
   const scriptSourcePath =
     options.scriptPath || path.resolve(__dirname, '..', 'local-gpu-engine', 'gpu_voice_server.py');
+  const citEngineSrcPath =
+    options.citEngineSrcPath || path.resolve(__dirname, '..', 'cit-voice-engine', 'src');
   const workDir =
     options.workDir || path.resolve(__dirname, '..', 'local-gpu-engine');
   const port = Number(options.port || 8787);
   const host = '127.0.0.1';
   const baseUrl = `http://${host}:${port}`;
 
-  // Phân biệt máy cá nhân (.exe / Windows / macOS) với container cloud không có GPU
-  const isCloudContainer = Boolean(
-    !isElectron && (process.env.K_SERVICE || process.env.CLOUD_RUN_JOB || process.env.AIS_CONTAINER)
-  );
-  const canManageLocally = Boolean(isElectron || !isCloudContainer);
-
-  const venvDir = path.join(workDir, '.venv_gpu');
+  const prebuiltVenvDir = path.join(workDir, '.venv');
+  const managedVenvDir = path.join(workDir, '.venv_gpu');
   const modeFile = path.join(workDir, '.gpu_installed_mode');
   const autoFlagFile = path.join(workDir, '.gpu_auto_enabled');
   const prefModeFile = path.join(workDir, '.gpu_mode_pref');
   const installedScriptPath = path.join(workDir, 'gpu_voice_server.py');
 
-  function getVenvPythonPath() {
+  function getPythonInVenv(dir) {
     return process.platform === 'win32'
-      ? path.join(venvDir, 'Scripts', 'python.exe')
-      : path.join(venvDir, 'bin', 'python');
+      ? path.join(dir, 'Scripts', 'python.exe')
+      : path.join(dir, 'bin', 'python');
   }
+
+  function getActiveVenvDir() {
+    if (fs.existsSync(getPythonInVenv(prebuiltVenvDir))) {
+      return prebuiltVenvDir;
+    }
+    return managedVenvDir;
+  }
+
+  function getVenvPythonPath() {
+    return getPythonInVenv(getActiveVenvDir());
+  }
+
+  // Luon cho phep tu dong khoi chay dong co CIT Voice Studio cuc bo (ca trong .exe lan may chu Web sau cold start)
+  const canManageLocally = true;
 
   function readAutoEnabled() {
     try {
@@ -369,7 +380,7 @@ function createEmbeddedGpuManager(options = {}) {
     .catch(() => {});
 
   function isInstalled() {
-    return fs.existsSync(getVenvPythonPath()) && fs.existsSync(modeFile);
+    return fs.existsSync(getVenvPythonPath()) && (fs.existsSync(modeFile) || fs.existsSync(getPythonInVenv(prebuiltVenvDir)));
   }
 
   function ensureScriptInWorkDir() {
@@ -442,68 +453,154 @@ function createEmbeddedGpuManager(options = {}) {
     lastError = '';
   }
 
+  async function findOrInstallUv() {
+    const uvName = process.platform === 'win32' ? 'uv.exe' : 'uv';
+    const localUvDir = path.join(workDir, 'bin');
+    const localUvPath = path.join(localUvDir, uvName);
+    const homeDir = process.env.HOME || process.env.USERPROFILE || '';
+    const candidates = [
+      localUvPath,
+      homeDir ? path.join(homeDir, '.local', 'bin', uvName) : '',
+      homeDir ? path.join(homeDir, '.cargo', 'bin', uvName) : '',
+      uvName,
+    ].filter(Boolean);
+
+    for (const c of candidates) {
+      const out = await execFileText(c, ['--version'], 2500);
+      if (/^uv\s+\d/i.test(out)) return c;
+    }
+
+    // Tu dong tai trinh quan ly moi truong uv (~12MB, khong can cai Python thu cong tren Windows!)
+    try {
+      fs.mkdirSync(localUvDir, { recursive: true });
+      if (process.platform === 'win32') {
+        const psScript = [
+          "$ProgressPreference = 'SilentlyContinue'",
+          `$dest = '${localUvDir.replace(/'/g, "''")}'`,
+          "$zip = Join-Path $dest 'uv.zip'",
+          "Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip' -OutFile $zip",
+          "Expand-Archive -Path $zip -DestinationPath $dest -Force",
+          "Remove-Item $zip -Force -ErrorAction SilentlyContinue",
+        ].join('; ');
+        await runProcessWait('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psScript], {
+          cwd: workDir,
+        });
+      } else {
+        await runProcessWait('sh', ['-c', `curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="${localUvDir}" sh`], {
+          cwd: workDir,
+        });
+      }
+      if (fs.existsSync(localUvPath)) {
+        const out = await execFileText(localUvPath, ['--version'], 3000);
+        if (/^uv\s+\d/i.test(out)) return localUvPath;
+      }
+    } catch {
+      // fallback to system python if uv download failed
+    }
+    return null;
+  }
+
   async function installIfNeeded(requestedMode) {
     const wantMode = String(requestedMode || 'auto').toLowerCase();
     const prevInstalledMode = fs.existsSync(modeFile)
       ? fs.readFileSync(modeFile, 'utf8').trim()
       : '';
 
+    // Neu da co san moi truong .venv da cai du goi CIT Voice Studio -> dung ngay khong cai lai!
+    if (fs.existsSync(getPythonInVenv(prebuiltVenvDir))) {
+      return;
+    }
+
     const gpus = detectedGpus.length > 0 ? detectedGpus : await detectHostGpus();
     detectedGpus = gpus;
     const hasNvidia = gpus.some((g) => g.vendor === 'NVIDIA');
 
-    let ortPkg = 'onnxruntime';
+    let ortPkg = 'onnxruntime>=1.20.0';
+    let ortModeTag = 'onnxruntime';
     if (process.platform === 'win32') {
       if (wantMode === 'cpu') {
-        ortPkg = 'onnxruntime';
+        ortPkg = 'onnxruntime>=1.20.0';
+        ortModeTag = 'onnxruntime';
       } else if (wantMode === 'integrated' || wantMode === 'directml') {
-        // DirectML hỗ trợ MỌI card tích hợp (Intel UHD/Iris Xe/Arc, AMD iGPU) & cả card rời
-        ortPkg = 'onnxruntime-directml';
+        ortPkg = 'onnxruntime-directml>=1.20.0';
+        ortModeTag = 'onnxruntime-directml';
       } else if (hasNvidia && (wantMode === 'auto' || wantMode === 'discrete' || wantMode === 'cuda')) {
-        ortPkg = 'onnxruntime-gpu';
+        ortPkg = 'onnxruntime-gpu>=1.20.0';
+        ortModeTag = 'onnxruntime-gpu';
       } else {
-        ortPkg = 'onnxruntime-directml';
+        ortPkg = 'onnxruntime-directml>=1.20.0';
+        ortModeTag = 'onnxruntime-directml';
       }
     } else if (process.platform === 'linux' && hasNvidia && wantMode !== 'cpu') {
-      ortPkg = 'onnxruntime-gpu';
+      ortPkg = 'onnxruntime-gpu>=1.20.0';
+      ortModeTag = 'onnxruntime-gpu';
     }
 
-    if (fs.existsSync(getVenvPythonPath()) && prevInstalledMode === ortPkg) {
+    const citDeps = [
+      ortPkg,
+      'numpy<2.3',
+      'soundfile',
+      'soxr',
+      'kaldi-native-fbank>=1.20',
+      'sea-g2p>=0.13.0',
+      'tokenizers>=0.20,<1.0',
+      'huggingface_hub',
+      'certifi',
+    ];
+
+    const venvDir = managedVenvDir;
+    const venvPy = getPythonInVenv(venvDir);
+    if (fs.existsSync(venvPy) && prevInstalledMode === `cit-v2:${ortModeTag}`) {
       return;
     }
 
     state = 'installing';
     lastError = '';
     progressPercent = 12;
-    phaseMessage = 'Đang tìm Python trên máy tính...';
+    phaseMessage = 'Đang chuẩn bị môi trường CIT Voice Studio tích hợp...';
+
+    fs.mkdirSync(workDir, { recursive: true });
+
+    const uvBin = await findOrInstallUv();
+    if (uvBin) {
+      if (!fs.existsSync(venvPy)) {
+        progressPercent = 25;
+        phaseMessage = 'Đang tạo môi trường Python 3.11 gọn nhẹ cho CIT Voice Studio (1 lần duy nhất)...';
+        await runProcessWait(uvBin, ['venv', venvDir, '--python', '3.11'], { cwd: workDir });
+      }
+      progressPercent = 45;
+      phaseMessage = 'Đang cài lõi CIT Voice Studio ONNX & nhân bản giọng nói (chỉ cài 1 lần đầu)...';
+      await runProcessWait(uvBin, ['pip', 'install', '--python', venvPy, ...citDeps], {
+        cwd: workDir,
+        onOutput: (line) => {
+          if (/Downloading|Resolved/i.test(line)) {
+            progressPercent = Math.min(72, progressPercent + 3);
+          } else if (/Installed/i.test(line)) {
+            progressPercent = 78;
+          }
+        },
+      });
+      fs.writeFileSync(modeFile, `cit-v2:${ortModeTag}`, 'utf8');
+      return;
+    }
 
     const py = await findSystemPython();
     if (!py) {
       throw new Error(
-        'Máy tính chưa cài Python 3.10+. Hãy cài nhanh Python (nhớ tích "Add Python to PATH") rồi bấm Bật GPU lại.'
+        'Không thể tự tải môi trường Python cho CIT Voice Studio. Vui lòng kiểm tra kết nối mạng hoặc cài Python 3.11.'
       );
     }
 
-    fs.mkdirSync(workDir, { recursive: true });
-
-    if (!fs.existsSync(getVenvPythonPath())) {
+    if (!fs.existsSync(venvPy)) {
       progressPercent = 22;
-      phaseMessage = `Đang tạo môi trường GPU tích hợp (Python ${py.version})...`;
+      phaseMessage = `Đang tạo môi trường CIT Voice Studio (Python ${py.version})...`;
       await runProcessWait(py.bin, [...py.prefixArgs, '-m', 'venv', venvDir], { cwd: workDir });
     }
 
-    const venvPy = getVenvPythonPath();
     progressPercent = 36;
-    phaseMessage = `Đang cài trình tăng tốc ${
-      ortPkg === 'onnxruntime-gpu'
-        ? 'NVIDIA CUDA GPU'
-        : ortPkg === 'onnxruntime-directml'
-        ? 'DirectML (Card tích hợp & Card rời)'
-        : 'ONNX GPU/CPU'
-    } (chỉ cài 1 lần đầu)...`;
+    phaseMessage = 'Đang cài thư viện CIT Voice Studio ONNX (chỉ cài 1 lần đầu)...';
 
-    // Gỡ gói onnxruntime cũ khác loại nếu người dùng đổi giữa CUDA <-> DirectML
-    if (prevInstalledMode && prevInstalledMode !== ortPkg) {
+    if (prevInstalledMode && prevInstalledMode !== `cit-v2:${ortModeTag}`) {
       await runProcessWait(
         venvPy,
         ['-m', 'pip', 'uninstall', '-y', 'onnxruntime', 'onnxruntime-gpu', 'onnxruntime-directml'],
@@ -513,23 +610,7 @@ function createEmbeddedGpuManager(options = {}) {
 
     await runProcessWait(
       venvPy,
-      [
-        '-m',
-        'pip',
-        'install',
-        '--disable-pip-version-check',
-        '--upgrade',
-        ortPkg,
-        'numpy',
-        'soundfile',
-        'soxr',
-        'kaldi-native-fbank>=1.20',
-        'tokenizers>=0.20',
-        'huggingface_hub',
-        'PyYAML',
-        'librosa',
-        'pyvi',
-      ],
+      ['-m', 'pip', 'install', '--disable-pip-version-check', '--upgrade', ...citDeps],
       {
         cwd: workDir,
         onOutput: (line) => {
@@ -537,13 +618,13 @@ function createEmbeddedGpuManager(options = {}) {
             progressPercent = Math.min(72, progressPercent + 2);
           } else if (/Installing collected/i.test(line)) {
             progressPercent = 76;
-            phaseMessage = 'Đang hoàn tất cài đặt thư viện GPU tích hợp...';
+            phaseMessage = 'Đang hoàn tất cài đặt lõi CIT Voice Studio...';
           }
         },
       }
     );
 
-    fs.writeFileSync(modeFile, ortPkg, 'utf8');
+    fs.writeFileSync(modeFile, `cit-v2:${ortModeTag}`, 'utf8');
   }
 
   async function spawnServer(gpuMode) {
@@ -552,7 +633,7 @@ function createEmbeddedGpuManager(options = {}) {
 
     state = 'starting';
     progressPercent = 82;
-    phaseMessage = 'Đang khởi động động cơ GPU và nạp mô hình giọng nói (~5–15 giây)...';
+    phaseMessage = 'Đang khởi động động cơ CIT Voice Studio và nạp mô hình giọng nói...';
     lastError = '';
 
     const proc = spawn(
@@ -562,7 +643,11 @@ function createEmbeddedGpuManager(options = {}) {
         cwd: workDir,
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, PYTHONUTF8: '1' },
+        env: {
+          ...process.env,
+          PYTHONUTF8: '1',
+          CIT_VOICE_ENGINE_SRC: citEngineSrcPath,
+        },
       }
     );
     childProc = proc;
@@ -687,13 +772,32 @@ function createEmbeddedGpuManager(options = {}) {
     };
   }
 
+  async function waitUntilReady(timeoutMs = 25000) {
+    if (state === 'ready') return true;
+    const h0 = await probeLiveHealth();
+    if (h0 && h0.ready) return true;
+    if (!canManageLocally) return false;
+    if (state === 'idle' && readAutoEnabled()) {
+      autoEnableAndStart();
+    }
+    const deadline = Date.now() + Math.max(1000, timeoutMs);
+    while (Date.now() < deadline) {
+      if (state === 'ready') return true;
+      if (state === 'error') return false;
+      const h = await probeLiveHealth();
+      if (h && h.ready) return true;
+      await new Promise((r) => setTimeout(r, 450));
+    }
+    return state === 'ready';
+  }
+
   async function trySynthesizeViaLocalGpu(payload) {
     if (state !== 'ready') {
       const h = await probeLiveHealth();
       if (!h || !h.ready) return null;
     }
     try {
-      const res = await httpPostJson(`${baseUrl}/api/tts/neural`, payload, 30000);
+      const res = await httpPostJson(`${baseUrl}/api/tts/neural`, payload, 95000);
       if (res.status === 409) {
         const err = new Error('REF_CACHE_MISS');
         err.code = 'REF_CACHE_MISS';
@@ -710,9 +814,12 @@ function createEmbeddedGpuManager(options = {}) {
   }
 
   async function tryPrewarmViaLocalGpu(payload) {
-    if (state !== 'ready') return null;
+    if (state !== 'ready') {
+      const h = await probeLiveHealth();
+      if (!h || !h.ready) return null;
+    }
     try {
-      const res = await httpPostJson(`${baseUrl}/api/tts/prewarm`, payload, 10000);
+      const res = await httpPostJson(`${baseUrl}/api/tts/prewarm`, payload, 35000);
       return res.status === 200 ? res.data : null;
     } catch {
       return null;
@@ -726,6 +833,7 @@ function createEmbeddedGpuManager(options = {}) {
     autoStartIfInstalled,
     stop: stopProcess,
     isReady: () => state === 'ready',
+    waitUntilReady,
     trySynthesizeViaLocalGpu,
     tryPrewarmViaLocalGpu,
   };

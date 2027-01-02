@@ -212,6 +212,132 @@ export function saveCitPronunciationDict(entries: CitPronunciationEntry[]): CitP
   return cleaned;
 }
 
+// Bộ từ điển mở rộng chuyên dụng cho phát thanh, hành chính, quân sự Việt Nam
+export const CIT_BROADCAST_PRESET_ENTRIES: CitPronunciationEntry[] = [
+  { id: 'cit-dc', word: 'Đ/c', reading: 'đồng chí', matchCase: false },
+  { id: 'cit-hdnd', word: 'HĐND', reading: 'hội đồng nhân dân', matchCase: true },
+  { id: 'cit-ubmttq', word: 'UBMTTQ', reading: 'ủy ban mặt trận tổ quốc', matchCase: true },
+  { id: 'cit-qdnd', word: 'QĐND', reading: 'quân đội nhân dân', matchCase: true },
+  { id: 'cit-llvt', word: 'LLVT', reading: 'lực lượng vũ trang', matchCase: true },
+  { id: 'cit-bqp', word: 'BQP', reading: 'bộ quốc phòng', matchCase: true },
+  { id: 'cit-tcct', word: 'TCCT', reading: 'tổng cục chính trị', matchCase: true },
+  { id: 'cit-bch', word: 'BCH', reading: 'ban chỉ huy', matchCase: true },
+  { id: 'cit-pccc', word: 'PCCC', reading: 'phòng cháy chữa cháy', matchCase: true },
+  { id: 'cit-atgt', word: 'ATGT', reading: 'an toàn giao thông', matchCase: true },
+  { id: 'cit-antt', word: 'ANTT', reading: 'an ninh trật tự', matchCase: true },
+  { id: 'cit-bhxh', word: 'BHXH', reading: 'bảo hiểm xã hội', matchCase: true },
+  { id: 'cit-bhyt', word: 'BHYT', reading: 'bảo hiểm y tế', matchCase: true },
+  { id: 'cit-cntt', word: 'CNTT', reading: 'công nghệ thông tin', matchCase: true },
+  { id: 'cit-tw', word: 'TW', reading: 'trung ương', matchCase: true },
+  { id: 'cit-vov', word: 'VOV', reading: 'đài tiếng nói việt nam', matchCase: true },
+];
+
+function escapeCsvCell(val: string): string {
+  const s = String(val ?? '');
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+/**
+ * Xuất từ điển phát âm ra CSV chuẩn UTF-8 BOM (mở bằng Excel tiếng Việt không lỗi font,
+ * tương thích 100% định dạng CSV của CIT Voice Studio).
+ */
+export function exportCitDictToCsv(entries: CitPronunciationEntry[]): string {
+  const header = 'tu_goc,cach_doc,phan_biet_hoa_thuong';
+  const rows = entries.map(
+    (e) => `${escapeCsvCell(e.word)},${escapeCsvCell(e.reading)},${e.matchCase ? '1' : '0'}`
+  );
+  return `\uFEFF${header}\n${rows.join('\n')}\n`;
+}
+
+function parseCsvRow(line: string): string[] {
+  const cells: string[] = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',' || ch === ';' || ch === '\t') {
+      cells.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+/**
+ * Nhập từ điển phát âm từ CSV / TXT (hỗ trợ cả "từ gốc,cách đọc", "từ gốc = cách đọc", "từ gốc -> cách đọc").
+ */
+export function parseCitDictFromCsv(rawText: string): CitPronunciationEntry[] {
+  const cleaned = rawText.replace(/^\uFEFF/, '');
+  const lines = cleaned.split(/\r?\n/);
+  const result: CitPronunciationEntry[] = [];
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx].trim();
+    if (!line || line.startsWith('#')) continue;
+
+    let word = '';
+    let reading = '';
+    let matchCase = true;
+
+    if (line.includes('->')) {
+      const [w, ...rest] = line.split('->');
+      word = w.trim();
+      reading = rest.join('->').trim();
+    } else if (line.includes('=')) {
+      const [w, ...rest] = line.split('=');
+      word = w.trim();
+      reading = rest.join('=').trim();
+    } else {
+      const cols = parseCsvRow(line);
+      if (cols.length < 2) continue;
+      word = cols[0];
+      reading = cols[1];
+      if (cols[2] !== undefined && cols[2] !== '') {
+        const flag = cols[2].toLowerCase();
+        matchCase = !(flag === '0' || flag === 'false' || flag === 'no' || flag === 'khong' || flag === 'không');
+      }
+    }
+
+    const lowW = word.toLowerCase();
+    const lowR = reading.toLowerCase();
+    if (
+      !word ||
+      !reading ||
+      ((lowW === 'word' || lowW === 'tu_goc' || lowW === 'từ gốc' || lowW === 'term') &&
+        (lowR === 'reading' || lowR === 'cach_doc' || lowR === 'cách đọc' || lowR === 'pronunciation'))
+    ) {
+      continue;
+    }
+
+    result.push({
+      id: `cit-csv-${Date.now()}-${idx}`,
+      word,
+      reading,
+      matchCase,
+    });
+  }
+  return result;
+}
+
 // =========================================================================
 // 3. KẾT NỐI API CỤC BỘ CIT VOICE STUDIO (http://127.0.0.1:8001)
 // =========================================================================
@@ -304,6 +430,28 @@ export async function checkCitVoiceStudioServer(opts?: {
   const cfg = getCitVoiceStudioConfig();
   const baseUrl = (opts?.customUrl || cfg.url || CIT_DEFAULT_API_URL).replace(/\/+$/, '');
   const now = Date.now();
+
+  if (
+    !opts?.force &&
+    typeof window !== 'undefined' &&
+    window.location.protocol === 'https:' &&
+    window.location.hostname !== 'localhost' &&
+    window.location.hostname !== '127.0.0.1' &&
+    /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?/i.test(baseUrl)
+  ) {
+    return {
+      reachable: false,
+      ready: false,
+      status: 'offline',
+      engine: '',
+      backend: '',
+      device: '',
+      sampleRate: 24000,
+      supportsCloning: false,
+      voices: [],
+      checkedAt: now,
+    };
+  }
 
   const cacheTtlMs = cachedCitHealth?.ready ? 25_000 : 60_000;
   if (!opts?.force && cachedCitHealth && now - cachedCitHealth.checkedAt < cacheTtlMs) {
@@ -402,13 +550,15 @@ export async function checkCitVoiceStudioServer(opts?: {
 }
 
 /**
- * Gọi trực tiếp endpoint công khai POST /api/tts/generate của CIT Voice Studio (http://127.0.0.1:8001).
+ * Gọi trực tiếp endpoint công khai POST /api/tts/generate (hoặc nhân bản Zero-Shot) của CIT Voice Studio (http://127.0.0.1:8001).
  */
 export async function synthesizeViaCitVoiceStudioApi(params: {
   text: string;
   citVoiceName: string;
   speed: number;
   temperature?: number;
+  referenceAudioBase64?: string;
+  referenceText?: string;
   abortSignal?: AbortSignal;
 }): Promise<{
   bytes: Uint8Array;
@@ -416,12 +566,16 @@ export async function synthesizeViaCitVoiceStudioApi(params: {
   sampleRate: number;
   durationSec?: number;
   engineLabel: string;
+  clonedReal?: boolean;
 } | null> {
   const cfg = getCitVoiceStudioConfig();
   if (!cfg.enabled) return null;
 
   const health = await checkCitVoiceStudioServer();
   if (!health.reachable || !health.ready) return null;
+
+  const hasCloneRef = Boolean(params.referenceAudioBase64 && params.referenceAudioBase64.length > 256);
+  if (hasCloneRef && !health.supportsCloning) return null;
 
   const controller = new AbortController();
   const onOuterAbort = () => controller.abort();
@@ -434,17 +588,26 @@ export async function synthesizeViaCitVoiceStudioApi(params: {
     };
     if (cfg.apiKey) headers['X-API-Key'] = cfg.apiKey;
 
+    const payload: Record<string, unknown> = {
+      text: params.text,
+      voice_id: params.citVoiceName,
+      speed: Math.max(0.75, Math.min(1.5, params.speed || 1.0)),
+      temperature: params.temperature ?? cfg.temperature ?? 0.75,
+      format: 'mp3',
+      use_pronunciation_dict: false,
+    };
+
+    if (hasCloneRef) {
+      payload.reference_audio_base64 = params.referenceAudioBase64;
+      if (params.referenceText?.trim()) {
+        payload.reference_text = params.referenceText.trim();
+      }
+    }
+
     const resp = await fetch(`${cfg.url}/api/tts/generate`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        text: params.text,
-        voice_id: params.citVoiceName,
-        speed: Math.max(0.75, Math.min(1.5, params.speed || 1.0)),
-        temperature: params.temperature ?? cfg.temperature ?? 0.75,
-        format: 'mp3',
-        use_pronunciation_dict: false,
-      }),
+      body: JSON.stringify(payload),
       signal: controller.signal,
     });
 
@@ -465,7 +628,10 @@ export async function synthesizeViaCitVoiceStudioApi(params: {
       mimeType,
       sampleRate: Number.isFinite(srHeader) && srHeader >= 8000 ? srHeader : 48000,
       durationSec: Number.isFinite(durHeader) && durHeader > 0 ? durHeader : undefined,
-      engineLabel: `CIT Voice Studio (${health.engine}) · ${params.citVoiceName}`,
+      engineLabel: hasCloneRef
+        ? `CIT Voice Studio (${health.engine}) · Nhân bản giọng thật`
+        : `CIT Voice Studio (${health.engine}) · ${params.citVoiceName}`,
+      clonedReal: hasCloneRef,
     };
   } catch (err) {
     if (params.abortSignal?.aborted) throw err;

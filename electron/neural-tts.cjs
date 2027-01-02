@@ -2715,7 +2715,10 @@ async function synthesizeFreeNeuralVietnamese({
     return winner;
   }
 
-  // 2. GIỌNG NGƯỜI THẬT 3 MIỀN CHUẨN CIT VOICE STUDIO (Đua song song siêu tốc: VieNeu-TTS v3 GPU <= 2.2s vs Viettel AI ~0.5s)
+  // 2. GIỌNG NGƯỜI THẬT 3 MIỀN CHUẨN CIT VOICE STUDIO (Đua song song ổn định tuyệt đối: không bao giờ treo chờ GPU Space!)
+  const withTimeCap = (promise, ms) =>
+    Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve(null), ms))]);
+
   const canTryVieNeuGpu =
     Boolean(profile.vieneuVoice) &&
     VIENEU_SPACES.some((s) => s.isZeroGpu && Date.now() >= s.cooldownUntil);
@@ -2756,36 +2759,29 @@ async function synthesizeFreeNeuralVietnamese({
           .catch(() => null)
       : Promise.resolve(null);
 
-    // Nếu có cả 2 nhánh: cho VieNeu GPU tối đa 2.2s để thắng; quá 2.2s lấy ngay Viettel AI (đã xong trong ~0.5s) để không bao giờ chờ lâu!
     if (canTryVieNeuGpu && canTryViettel) {
-      const fastBudget = new Promise((resolve) => setTimeout(() => resolve('TIMEOUT'), 2200));
-      const vieNeuOrBudget = await Promise.race([vieNeuPromise, fastBudget]);
-      if (vieNeuOrBudget && vieNeuOrBudget !== 'TIMEOUT') {
-        setCachedTtsResult(cacheKey, vieNeuOrBudget);
-        return vieNeuOrBudget;
+      // Cho VieNeu GPU tối đa 2.2s; quá 2.2s lấy ngay Viettel AI (giới hạn 6.5s) rồi chuyển ngay sang Edge/Bing/Google nếu cả 2 bận!
+      const fastVieNeu = await withTimeCap(vieNeuPromise, 2200);
+      if (fastVieNeu) {
+        setCachedTtsResult(cacheKey, fastVieNeu);
+        return fastVieNeu;
       }
-      const viettelOut = await viettelPromise;
-      if (viettelOut) {
-        setCachedTtsResult(cacheKey, viettelOut);
-        return viettelOut;
-      }
-      const lateVieNeu = await vieNeuPromise;
-      if (lateVieNeu) {
-        setCachedTtsResult(cacheKey, lateVieNeu);
-        return lateVieNeu;
+      const fastViettel = await withTimeCap(viettelPromise, 6500);
+      if (fastViettel) {
+        setCachedTtsResult(cacheKey, fastViettel);
+        return fastViettel;
       }
     } else if (canTryViettel) {
-      const viettelOut = await viettelPromise;
-      if (viettelOut) {
-        setCachedTtsResult(cacheKey, viettelOut);
-        return viettelOut;
+      const fastViettel = await withTimeCap(viettelPromise, 6500);
+      if (fastViettel) {
+        setCachedTtsResult(cacheKey, fastViettel);
+        return fastViettel;
       }
     } else if (canTryVieNeuGpu) {
-      const fastBudget = new Promise((resolve) => setTimeout(() => resolve('TIMEOUT'), 3500));
-      const vieNeuOrBudget = await Promise.race([vieNeuPromise, fastBudget]);
-      if (vieNeuOrBudget && vieNeuOrBudget !== 'TIMEOUT') {
-        setCachedTtsResult(cacheKey, vieNeuOrBudget);
-        return vieNeuOrBudget;
+      const fastVieNeu = await withTimeCap(vieNeuPromise, 3500);
+      if (fastVieNeu) {
+        setCachedTtsResult(cacheKey, fastVieNeu);
+        return fastVieNeu;
       }
     }
   }

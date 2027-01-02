@@ -3,6 +3,7 @@ import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import {
   ArrowLeft,
   BellRing,
+  BookOpen,
   CalendarClock,
   ChevronDown,
   ChevronUp,
@@ -11,6 +12,7 @@ import {
   FileText,
   FileUp,
   Home,
+  KeyRound,
   Mic,
   Pause,
   Play,
@@ -18,6 +20,7 @@ import {
   Radio,
   RotateCcw,
   Settings,
+  ShieldCheck,
   Sliders,
   Square,
   Trash2,
@@ -56,6 +59,14 @@ import { PortalLoginScreen } from './components/PortalLoginScreen';
 import { AccountModal } from './components/AccountModal';
 import { AppHeaderBar } from './components/AppHeaderBar';
 import { SettingsPanel } from './components/SettingsPanel';
+import { PronunciationDictPanel } from './components/PronunciationDictPanel';
+import { LicenseGateModal } from './components/LicenseGateModal';
+import {
+  activateLicenseKey,
+  getCurrentLicenseSnapshot,
+  syncLicenseWithHost,
+  type LicenseSnapshot,
+} from './utils/licenseStore';
 import { extractWaveformPeaks } from './utils/audioMixer';
 import { playBroadcastReminderChime } from './utils/broadcastChime';
 import { extractTextFromDocumentFile } from './utils/wordDocs';
@@ -86,7 +97,6 @@ import {
   warmupInAppVoiceEngine,
 } from './utils/offlineTts';
 import {
-  CIT_DEFAULT_PRONUNCIATION_ENTRIES,
   CIT_PAUSE_TAG_PRESETS,
   CitPronunciationEntry,
   loadCitPronunciationDict,
@@ -105,6 +115,36 @@ const DEFAULT_CLONE_SAMPLE_TEXT =
   'Kính chào quý thính giả, hôm nay trời nắng đẹp, tôi thu âm giọng nói thật của mình để phát bản tin hằng ngày cho đơn vị.';
 
 export default function App() {
+  // Trạng thái dùng thử 7 ngày & bản quyền vĩnh viễn
+  const [licenseSnapshot, setLicenseSnapshot] = useState<LicenseSnapshot>(() =>
+    getCurrentLicenseSnapshot()
+  );
+  const [showLicenseModal, setShowLicenseModal] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    syncLicenseWithHost()
+      .then((snap) => {
+        if (active) setLicenseSnapshot(snap);
+      })
+      .catch(() => {});
+    const timer = window.setInterval(() => {
+      if (active) {
+        setLicenseSnapshot(getCurrentLicenseSnapshot());
+      }
+    }, 60_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const handleActivateLicense = async (rawKey: string) => {
+    const result = await activateLicenseKey(rawKey);
+    setLicenseSnapshot(result.snapshot);
+    return { ok: result.ok, message: result.message };
+  };
+
   // Quản lý tài khoản cán bộ & phiên đăng nhập cục bộ
   const [accounts, setAccounts] = useState<UserAccount[]>(() => loadAccounts());
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(() => {
@@ -129,7 +169,7 @@ export default function App() {
       remember,
       signedInAt: new Date().toISOString(),
     });
-    // Khởi động ngầm bộ giọng nói AI Piper TTS (VAIS-1000 Medium + VIVOS) ngay khi đăng nhập
+    // Khởi động ngầm động cơ CIT Voice Studio (VieNeu-TTS v3 Turbo) ngay khi đăng nhập
     warmupInAppVoiceEngine(TTS_VOICES[0].id);
     setActiveView('tts');
   };
@@ -233,9 +273,6 @@ export default function App() {
     loadCitPronunciationDict()
   );
   const [showCitDictEditor, setShowCitDictEditor] = useState(false);
-  const [newDictWord, setNewDictWord] = useState('');
-  const [newDictReading, setNewDictReading] = useState('');
-  const [newDictMatchCase, setNewDictMatchCase] = useState(true);
   const ttsTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [cloneDoneNotice, setCloneDoneNotice] = useState('');
   const [wordImportNotice, setWordImportNotice] = useState('');
@@ -282,32 +319,8 @@ export default function App() {
     });
   };
 
-  const handleAddDictEntry = () => {
-    const word = newDictWord.trim();
-    const reading = newDictReading.trim();
-    if (!word || !reading) return;
-    const next: CitPronunciationEntry[] = [
-      {
-        id: `cit-custom-${Date.now()}`,
-        word,
-        reading,
-        matchCase: newDictMatchCase,
-      },
-      ...citDictEntries.filter((e) => e.word.toLowerCase() !== word.toLowerCase()),
-    ];
+  const handleUpdateCitDict = (next: CitPronunciationEntry[]) => {
     const saved = saveCitPronunciationDict(next);
-    setCitDictEntries(saved);
-    setNewDictWord('');
-    setNewDictReading('');
-  };
-
-  const handleRemoveDictEntry = (id: string) => {
-    const saved = saveCitPronunciationDict(citDictEntries.filter((e) => e.id !== id));
-    setCitDictEntries(saved);
-  };
-
-  const handleResetCitDict = () => {
-    const saved = saveCitPronunciationDict([...CIT_DEFAULT_PRONUNCIATION_ENTRIES]);
     setCitDictEntries(saved);
   };
 
@@ -1779,6 +1792,49 @@ export default function App() {
           )}
         </AnimatePresence>
 
+        {/* Màn hình khóa bắt buộc nhập mã bản quyền khi hết hạn dùng thử 7 ngày */}
+        {licenseSnapshot.status === 'expired' && (
+          <LicenseGateModal
+            mode="locked"
+            snapshot={licenseSnapshot}
+            onActivate={handleActivateLicense}
+          />
+        )}
+
+        {/* Cửa sổ nhập mã bản quyền vĩnh viễn trong thời gian đang dùng thử */}
+        <AnimatePresence>
+          {showLicenseModal && licenseSnapshot.status === 'trial' && (
+            <LicenseGateModal
+              mode="modal"
+              snapshot={licenseSnapshot}
+              onActivate={handleActivateLicense}
+              onClose={() => setShowLicenseModal(false)}
+            />
+          )}
+        </AnimatePresence>
+
+        {/* Thanh trạng thái bản dùng thử 7 ngày */}
+        {licenseSnapshot.status === 'trial' && (
+          <div className="bg-gradient-to-r from-[#4A080C] via-[#6E0D14] to-[#4A080C] border-b border-[#E3B23C]/50 text-[#FFF8E7] px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 font-semibold">
+              <KeyRound className="w-3.5 h-3.5 text-[#FCE59A] shrink-0" />
+              <span>
+                Bản dùng thử {licenseSnapshot.trialDays} ngày · Còn{' '}
+                <strong className="text-[#FCE59A]">{licenseSnapshot.daysRemaining} ngày</strong>{' '}
+                (hết hạn {new Date(licenseSnapshot.expiresAt).toLocaleDateString('vi-VN')})
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowLicenseModal(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-gradient-to-b from-[#F8DC7C] to-[#E3B23C] text-[#4A080B] font-extrabold hover:brightness-105 cursor-pointer"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>Nhập key bản quyền vĩnh viễn</span>
+            </button>
+          </div>
+        )}
+
         <AnimatePresence mode="wait">
           {/* MÀN HÌNH 1: TRANG MỞ ĐẦU KÈM ĐĂNG NHẬP & QUẢN LÝ TÀI KHOẢN */}
           {activeView === 'portal' ? (
@@ -2273,7 +2329,31 @@ export default function App() {
 
                                     <button
                                       type="button"
-                                      onClick={() => setShowVoiceSettings((v) => !v)}
+                                      onClick={() => {
+                                        setShowCitDictEditor((v) => !v);
+                                        setShowVoiceSettings(false);
+                                      }}
+                                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer transition-colors whitespace-nowrap ${
+                                        showCitDictEditor
+                                          ? 'bg-[#0F766E] border-[#0F766E] text-white'
+                                          : 'border-[#B8DCD5] bg-[#F2FBF9] hover:bg-[#E2F5F1] text-[#0F766E]'
+                                      }`}
+                                    >
+                                      <BookOpen className="w-3.5 h-3.5" />
+                                      <span>Từ điển cách đọc ({citDictEntries.length})</span>
+                                      {showCitDictEditor ? (
+                                        <ChevronUp className="w-3.5 h-3.5" />
+                                      ) : (
+                                        <ChevronDown className="w-3.5 h-3.5" />
+                                      )}
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setShowVoiceSettings((v) => !v);
+                                        setShowCitDictEditor(false);
+                                      }}
                                       className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer transition-colors whitespace-nowrap ${
                                         showVoiceSettings
                                           ? 'bg-[#A61B24] border-[#A61B24] text-white'
@@ -2318,12 +2398,34 @@ export default function App() {
                                     · Tốc độ: <strong className="text-[#1F1A17]">{ttsSpeed.toFixed(2)}x</strong> · Cao độ:{' '}
                                     <strong className="text-[#1F1A17]">
                                       {ttsPitch > 0 ? `+${ttsPitch}` : ttsPitch}
-                                    </strong>
+                                    </strong>{' '}
+                                    · Từ điển: <strong className="text-[#0F766E]">{citDictEntries.length} từ</strong>
                                   </span>
                                   {wordImportNotice && (
                                     <span className="font-semibold text-[#116B55]">{wordImportNotice}</span>
                                   )}
                                 </div>
+
+                                {/* MỤC TỪ ĐIỂN PHÁT ÂM — QUY ĐỊNH CÁC TỪ ĐỌC NHƯ THẾ NÀO */}
+                                <AnimatePresence>
+                                  {showCitDictEditor && (
+                                    <motion.div
+                                      key="tts-pronunciation-dict-panel"
+                                      initial={{ opacity: 0, y: -6 }}
+                                      animate={{ opacity: 1, y: 0 }}
+                                      exit={{ opacity: 0, y: -6 }}
+                                      transition={{ duration: 0.18, ease: CINEMATIC_EASE }}
+                                    >
+                                      <PronunciationDictPanel
+                                        compact
+                                        entries={citDictEntries}
+                                        onChange={handleUpdateCitDict}
+                                        sampleText={ttsText}
+                                        onClose={() => setShowCitDictEditor(false)}
+                                      />
+                                    </motion.div>
+                                  )}
+                                </AnimatePresence>
 
                                 {/* KHUNG CÀI ĐẶT GIỌNG ĐỌC & TỐC ĐỘ — ẨN MẶC ĐỊNH, ẤN "Cài đặt giọng & tốc độ" MỚI HIỆN RA */}
                                 <AnimatePresence>
@@ -2403,7 +2505,7 @@ export default function App() {
                                           </optgroup>
                                         </select>
                                         <p className="mt-1.5 text-[11px] text-[#786D66]">
-                                          CIT Voice Studio (VieNeu-TTS v3 Turbo · 27 giọng 3 miền + Giọng nhân bản · Dự phòng Offline AI Piper TTS · Apache-2.0).
+                                          CIT Voice Studio (VieNeu-TTS v3 Turbo · 27 giọng 3 miền + Nhân bản giọng thật · Apache-2.0).
                                         </p>
                                       </div>
 
@@ -2418,43 +2520,6 @@ export default function App() {
                                               selectedClonedVoice.sampleAudioDataUrl)
                                               ? `${selectedClonedVoice.acousticSummary} — Chỉ cần bấm Chuyển văn bản thành giọng nói (MP3).`
                                               : 'Chưa nạp file giọng mẫu — bấm Ghi âm Mic hoặc Tải file mẫu ở thanh phía trên để kích hoạt.'}
-                                          </div>
-                                          <div className="pt-1 border-t border-[#EADBB8]/70 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#5C534D]">
-                                            {appGpuStatus?.ready || appGpuExternalReady ? (
-                                              <span className="font-semibold text-[#059669]">
-                                                GPU đã tự động bật: {appGpuStatus?.activeGpuName || appGpuExternalReady}
-                                              </span>
-                                            ) : appGpuStatus?.state === 'installing' || appGpuStatus?.state === 'starting' ? (
-                                              <span className="font-semibold text-[#B45309]">
-                                                Đang tự động bật GPU: {appGpuStatus.phaseMessage} ({appGpuStatus.progressPercent}%)
-                                              </span>
-                                            ) : appGpuStatus?.canManageLocally ? (
-                                              <>
-                                                <span>
-                                                  {appGpuStatus.state === 'error'
-                                                    ? `Tự động bật GPU gặp lỗi: ${appGpuStatus.error || 'Chưa khởi chạy được.'}`
-                                                    : 'GPU đang tắt — bấm để bật lại:'}
-                                                </span>
-                                                <button
-                                                  type="button"
-                                                  onClick={handleQuickEnableInAppGpu}
-                                                  className="px-2.5 py-1 rounded-lg bg-[#059669] hover:bg-[#047857] text-white font-bold cursor-pointer"
-                                                >
-                                                  Bật lại GPU
-                                                </button>
-                                              </>
-                                            ) : (
-                                              <>
-                                                <span>Đã tự động bật WebGPU trình duyệt · Bản Windows (.exe) tự bật GPU rời &amp; tích hợp</span>
-                                                <button
-                                                  type="button"
-                                                  onClick={() => setActiveView('settings')}
-                                                  className="font-bold text-[#059669] hover:text-[#047857] underline cursor-pointer"
-                                                >
-                                                  Xem cấu hình GPU
-                                                </button>
-                                              </>
-                                            )}
                                           </div>
                                         </div>
                                       )}
@@ -2505,114 +2570,6 @@ export default function App() {
                                         </div>
                                       </div>
 
-                                      {/* Từ điển phát âm CIT Voice Studio (src/vieneu_utils/pronunciation.py) */}
-                                      <div className="pt-2 border-t border-[#EFE8DA] space-y-2.5">
-                                        <div className="flex items-center justify-between gap-2">
-                                          <button
-                                            type="button"
-                                            onClick={() => setShowCitDictEditor((v) => !v)}
-                                            className="inline-flex items-center gap-1.5 text-xs font-bold text-[#1F1A17] hover:text-[#A61B24] cursor-pointer"
-                                          >
-                                            <span>Từ điển phát âm CIT ({citDictEntries.length} từ viết tắt / thuật ngữ)</span>
-                                            {showCitDictEditor ? (
-                                              <ChevronUp className="w-3.5 h-3.5" />
-                                            ) : (
-                                              <ChevronDown className="w-3.5 h-3.5" />
-                                            )}
-                                          </button>
-                                          {showCitDictEditor && (
-                                            <button
-                                              type="button"
-                                              onClick={handleResetCitDict}
-                                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#6B615A] hover:text-[#A61B24] cursor-pointer"
-                                            >
-                                              <RotateCcw className="w-3 h-3" />
-                                              <span>Khôi phục 19 từ mặc định</span>
-                                            </button>
-                                          )}
-                                        </div>
-
-                                        {showCitDictEditor && (
-                                          <div className="rounded-xl border border-[#E6DFD1] bg-white p-3 space-y-2.5">
-                                            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                                              <input
-                                                type="text"
-                                                value={newDictWord}
-                                                onChange={(e) => setNewDictWord(e.target.value)}
-                                                placeholder="Từ gốc (VD: UBND, SGK)"
-                                                className="sm:col-span-4 px-2.5 py-1.5 text-xs border border-[#DDD6CA] rounded-lg bg-[#FDFCFA]"
-                                              />
-                                              <input
-                                                type="text"
-                                                value={newDictReading}
-                                                onChange={(e) => setNewDictReading(e.target.value)}
-                                                onKeyDown={(e) => {
-                                                  if (e.key === 'Enter') {
-                                                    e.preventDefault();
-                                                    handleAddDictEntry();
-                                                  }
-                                                }}
-                                                placeholder="Cách đọc (VD: ủy ban nhân dân)"
-                                                className="sm:col-span-5 px-2.5 py-1.5 text-xs border border-[#DDD6CA] rounded-lg bg-[#FDFCFA]"
-                                              />
-                                              <button
-                                                type="button"
-                                                onClick={handleAddDictEntry}
-                                                disabled={!newDictWord.trim() || !newDictReading.trim()}
-                                                className="sm:col-span-3 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#A61B24] hover:bg-[#8C151D] text-white text-xs font-bold disabled:opacity-45 cursor-pointer"
-                                              >
-                                                <Plus className="w-3.5 h-3.5" />
-                                                <span>Thêm từ</span>
-                                              </button>
-                                            </div>
-
-                                            <label className="inline-flex items-center gap-1.5 text-[11px] text-[#5C534D] cursor-pointer select-none">
-                                              <input
-                                                type="checkbox"
-                                                checked={newDictMatchCase}
-                                                onChange={(e) => setNewDictMatchCase(e.target.checked)}
-                                                className="rounded border-[#CFC5B4] accent-[#A61B24]"
-                                              />
-                                              <span>Phân biệt chữ HOA/thường (khuyên bật cho từ viết tắt như UBND, CPU)</span>
-                                            </label>
-
-                                            <div className="max-h-36 overflow-y-auto divide-y divide-[#F3EFE7] border border-[#EFEAE0] rounded-lg">
-                                              {citDictEntries.length === 0 ? (
-                                                <div className="p-2.5 text-[11px] text-[#786D66] text-center">
-                                                  Chưa có từ nào trong từ điển phát âm.
-                                                </div>
-                                              ) : (
-                                                citDictEntries.map((entry) => (
-                                                  <div
-                                                    key={entry.id}
-                                                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
-                                                  >
-                                                    <div className="min-w-0 truncate">
-                                                      <span className="font-bold text-[#1F1A17]">{entry.word}</span>
-                                                      <span className="mx-1.5 text-[#9B9088]">→</span>
-                                                      <span className="text-[#4A423D]">{entry.reading}</span>
-                                                      {entry.matchCase && (
-                                                        <span className="ml-1.5 text-[10px] font-semibold text-[#786D66]">
-                                                          [Aa]
-                                                        </span>
-                                                      )}
-                                                    </div>
-                                                    <button
-                                                      type="button"
-                                                      onClick={() => handleRemoveDictEntry(entry.id)}
-                                                      className="p-1 text-[#786D66] hover:text-[#A61B24] cursor-pointer shrink-0"
-                                                      title="Xóa mục từ điển"
-                                                    >
-                                                      <X className="w-3.5 h-3.5" />
-                                                    </button>
-                                                  </div>
-                                                ))
-                                              )}
-                                            </div>
-                                          </div>
-                                        )}
-                                      </div>
-
                                       <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#EFE8DA]">
                                         <label className="flex items-center gap-2 text-xs text-[#4A413B] cursor-pointer select-none">
                                           <input
@@ -2625,7 +2582,7 @@ export default function App() {
                                         </label>
                                         <div className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#116B55]">
                                           <Zap className="w-3 h-3" />
-                                          <span>CIT Voice Studio (VieNeu-TTS v3 · Dự phòng Piper Offline)</span>
+                                          <span>CIT Voice Studio (VieNeu-TTS v3 Turbo)</span>
                                         </div>
                                       </div>
                                     </motion.div>
@@ -2938,6 +2895,10 @@ export default function App() {
                             onExportBackup={handleExportBackup}
                             onImportBackup={handleImportBackup}
                             onResetDefaults={handleResetDefaults}
+                            citDictEntries={citDictEntries}
+                            onCitDictEntriesChange={handleUpdateCitDict}
+                            licenseSnapshot={licenseSnapshot}
+                            onActivateLicense={handleActivateLicense}
                           />
                         )}
                   </div>

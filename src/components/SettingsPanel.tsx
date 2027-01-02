@@ -1,21 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Bell,
   CheckCircle2,
-  Cpu,
+  Clock,
   Database,
   Download,
+  KeyRound,
   LogOut,
   Mic,
-  Play,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Sliders,
-  Square,
   Upload,
   UserCog,
   Volume2,
-  Zap,
 } from 'lucide-react';
 import {
   ClonedVoiceProfile,
@@ -25,27 +25,19 @@ import {
 } from '../types';
 import { getInitials } from '../utils/authStore';
 import {
-  BrowserWebGpuInfo,
-  checkLocalGpuEngine,
-  detectBrowserWebGpuAdapters,
-  EmbeddedGpuEngineStatus,
-  getEmbeddedGpuStatus,
-  getLocalGpuConfig,
-  GpuPreferenceMode,
-  LocalGpuConfig,
-  LocalGpuHealth,
-  setLocalGpuConfig,
-  startEmbeddedGpu,
-  stopEmbeddedGpu,
-} from '../utils/offlineTts';
-import {
   CIT_DEFAULT_API_URL,
+  CitPronunciationEntry,
   CitServerHealth,
   CitVoiceStudioConfig,
   checkCitVoiceStudioServer,
   getCitVoiceStudioConfig,
   setCitVoiceStudioConfig,
 } from '../utils/citVoiceStudio';
+import { PronunciationDictPanel } from './PronunciationDictPanel';
+import {
+  formatLicenseKeyInput,
+  type LicenseSnapshot,
+} from '../utils/licenseStore';
 
 interface SettingsPanelProps {
   currentUser: UserAccount | null;
@@ -88,6 +80,12 @@ interface SettingsPanelProps {
   onExportBackup: () => void;
   onImportBackup: (jsonText: string) => { ok: boolean; message: string };
   onResetDefaults: () => void;
+  // Từ điển phát âm (quy định cách đọc từ)
+  citDictEntries: CitPronunciationEntry[];
+  onCitDictEntriesChange: (next: CitPronunciationEntry[]) => void;
+  // Bản quyền phần mềm & dùng thử
+  licenseSnapshot: LicenseSnapshot;
+  onActivateLicense: (rawKey: string) => Promise<{ ok: boolean; message: string }>;
 }
 
 export function SettingsPanel({
@@ -97,8 +95,8 @@ export function SettingsPanel({
   ttsVoice,
   onTtsVoiceChange,
   clonedVoices,
-  ttsQualityMode,
-  onTtsQualityModeChange,
+  ttsQualityMode: _ttsQualityMode,
+  onTtsQualityModeChange: _onTtsQualityModeChange,
   ttsSpeed,
   onTtsSpeedChange,
   ttsPitch,
@@ -122,14 +120,16 @@ export function SettingsPanel({
   onExportBackup,
   onImportBackup,
   onResetDefaults,
+  citDictEntries,
+  onCitDictEntriesChange,
+  licenseSnapshot,
+  onActivateLicense,
 }: SettingsPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
-  const [gpuConfig, setGpuConfigState] = useState<LocalGpuConfig>(() => getLocalGpuConfig());
-  const [gpuHealth, setGpuHealth] = useState<LocalGpuHealth | null>(null);
-  const [embeddedGpu, setEmbeddedGpu] = useState<EmbeddedGpuEngineStatus | null>(null);
-  const [webGpuInfo, setWebGpuInfo] = useState<BrowserWebGpuInfo | null>(null);
-  const [checkingGpu, setCheckingGpu] = useState(false);
+  const [licenseInput, setLicenseInput] = useState('');
+  const [licenseSubmitting, setLicenseSubmitting] = useState(false);
+  const [licenseFeedback, setLicenseFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [citConfig, setCitConfigState] = useState<CitVoiceStudioConfig>(() =>
     getCitVoiceStudioConfig()
   );
@@ -151,79 +151,9 @@ export function SettingsPanel({
     setCitConfigState(updated);
   };
 
-  const refreshGpuHealth = async (force = true, customUrl?: string) => {
-    setCheckingGpu(true);
-    try {
-      const [emb, health] = await Promise.all([
-        getEmbeddedGpuStatus(),
-        checkLocalGpuEngine({ force, customUrl }),
-      ]);
-      if (emb) setEmbeddedGpu(emb);
-      setGpuHealth(health);
-    } finally {
-      setCheckingGpu(false);
-    }
-  };
-
   useEffect(() => {
-    detectBrowserWebGpuAdapters()
-      .then((info) => setWebGpuInfo(info))
-      .catch(() => {});
-    void refreshGpuHealth(false);
     void refreshCitHealth(false);
   }, []);
-
-  // Tự động cập nhật tiến độ cài/khởi động GPU tích hợp trong app (mỗi 1.5s khi đang bật)
-  useEffect(() => {
-    if (!embeddedGpu || (embeddedGpu.state !== 'installing' && embeddedGpu.state !== 'starting')) {
-      return;
-    }
-    const timer = window.setInterval(async () => {
-      const next = await getEmbeddedGpuStatus();
-      if (next) {
-        setEmbeddedGpu(next);
-        if (next.state === 'ready') {
-          const h = await checkLocalGpuEngine({ force: true });
-          setGpuHealth(h);
-        }
-      }
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [embeddedGpu?.state]);
-
-  const updateGpuCfg = (patch: Partial<LocalGpuConfig>) => {
-    const updated = setLocalGpuConfig(patch);
-    setGpuConfigState(updated);
-  };
-
-  const handleStartEmbeddedGpu = async (modeOverride?: GpuPreferenceMode, forceRestart = false) => {
-    const targetMode = modeOverride || gpuConfig.gpuMode;
-    if (modeOverride && modeOverride !== gpuConfig.gpuMode) {
-      updateGpuCfg({ gpuMode: modeOverride });
-    }
-    setCheckingGpu(true);
-    try {
-      const st = await startEmbeddedGpu(targetMode, forceRestart);
-      if (st) {
-        setEmbeddedGpu(st);
-        showNotice('ok', st.phaseMessage || 'Đang khởi động bộ tăng tốc GPU tích hợp trong app...');
-      }
-    } finally {
-      setCheckingGpu(false);
-    }
-  };
-
-  const handleStopEmbeddedGpu = async () => {
-    setCheckingGpu(true);
-    try {
-      const st = await stopEmbeddedGpu();
-      if (st) setEmbeddedGpu(st);
-      setGpuHealth(await checkLocalGpuEngine({ force: true }));
-      showNotice('ok', 'Đã tắt bộ tăng tốc GPU tích hợp.');
-    } finally {
-      setCheckingGpu(false);
-    }
-  };
 
   const showNotice = (kind: 'ok' | 'err', text: string) => {
     setNotice({ kind, text });
@@ -259,6 +189,124 @@ export function SettingsPanel({
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        {/* 0. BẢN QUYỀN PHẦN MỀM & KÍCH HOẠT VĨNH VIỄN */}
+        <section className="lg:col-span-12 bg-white border border-[#E2E8F0] rounded-2xl p-5 space-y-4 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#EEF2F6]">
+            <div className="flex items-center gap-2.5">
+              <span
+                className={`w-9 h-9 rounded-xl flex items-center justify-center ${
+                  licenseSnapshot.status === 'licensed'
+                    ? 'bg-[#ECFDF5] text-[#059669]'
+                    : 'bg-[#FFFBEB] text-[#B45309]'
+                }`}
+              >
+                {licenseSnapshot.status === 'licensed' ? (
+                  <ShieldCheck className="w-4.5 h-4.5" />
+                ) : (
+                  <KeyRound className="w-4.5 h-4.5" />
+                )}
+              </span>
+              <div>
+                <h3 className="text-sm font-bold text-[#0F172A]">Bản quyền phần mềm</h3>
+                <p className="text-[11px] text-[#64748B]">
+                  {licenseSnapshot.status === 'licensed'
+                    ? 'Phần mềm đã được kích hoạt bản quyền sử dụng vĩnh viễn trên máy này'
+                    : `Chế độ dùng thử ${licenseSnapshot.trialDays} ngày — nhập mã bản quyền để mở khóa sử dụng vĩnh viễn`}
+                </p>
+              </div>
+            </div>
+
+            {licenseSnapshot.status === 'licensed' ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] text-xs font-extrabold">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Đã kích hoạt vĩnh viễn</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] text-xs font-extrabold">
+                <Clock className="w-3.5 h-3.5" />
+                <span>
+                  Dùng thử · Còn {licenseSnapshot.daysRemaining} ngày (hết hạn{' '}
+                  {new Date(licenseSnapshot.expiresAt).toLocaleDateString('vi-VN')})
+                </span>
+              </span>
+            )}
+          </div>
+
+          {licenseSnapshot.status === 'licensed' ? (
+            <div className="rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="space-y-0.5">
+                <div className="font-bold text-[#14532D]">
+                  Mã bản quyền: <span className="font-mono tracking-wider">{licenseSnapshot.maskedKey}</span>
+                </div>
+                {licenseSnapshot.activatedAt && (
+                  <div className="text-[#166534]">
+                    Ngày kích hoạt: {new Date(licenseSnapshot.activatedAt).toLocaleDateString('vi-VN')} · Thời hạn: Vĩnh viễn (Offline)
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (licenseSubmitting) return;
+                setLicenseSubmitting(true);
+                setLicenseFeedback(null);
+                try {
+                  const res = await onActivateLicense(licenseInput);
+                  setLicenseFeedback({ ok: res.ok, text: res.message });
+                  if (res.ok) {
+                    setLicenseInput('');
+                  }
+                } finally {
+                  setLicenseSubmitting(false);
+                }
+              }}
+              className="space-y-3"
+            >
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <input
+                  type="text"
+                  value={licenseInput}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setLicenseInput(v.trim() ? formatLicenseKeyInput(v) : '');
+                    setLicenseFeedback(null);
+                  }}
+                  placeholder="Nhập mã bản quyền (VD: BTTT-XXXX-XXXX-XXXX-XXXX)"
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="flex-1 px-3.5 py-2.5 rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] focus:bg-white focus:border-[#9B1821] font-mono text-sm font-bold tracking-wider uppercase"
+                />
+                <button
+                  type="submit"
+                  disabled={licenseSubmitting || !licenseInput.trim()}
+                  className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#7A0E14] to-[#9E161E] hover:brightness-110 disabled:opacity-50 text-white text-xs font-extrabold cursor-pointer shrink-0"
+                >
+                  <ShieldCheck className="w-4 h-4 text-[#FCE59A]" />
+                  <span>{licenseSubmitting ? 'Đang kích hoạt...' : 'Kích hoạt vĩnh viễn'}</span>
+                </button>
+              </div>
+              {licenseFeedback && (
+                <div
+                  className={`rounded-xl px-3.5 py-2.5 text-xs font-semibold flex items-center gap-2 ${
+                    licenseFeedback.ok
+                      ? 'bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46]'
+                      : 'bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C]'
+                  }`}
+                >
+                  {licenseFeedback.ok ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>{licenseFeedback.text}</span>
+                </div>
+              )}
+            </form>
+          )}
+        </section>
+
         {/* 1. CÀI ĐẶT TÀI KHOẢN & ĐƠN VỊ */}
         <section className="lg:col-span-6 bg-white border border-[#E2E8F0] rounded-2xl p-5 space-y-4 shadow-xs">
           <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#EEF2F6]">
@@ -333,7 +381,7 @@ export function SettingsPanel({
               <div>
                 <h3 className="text-sm font-bold text-[#0F172A]">Cài đặt Giọng đọc CIT Voice Studio (VieNeu-TTS v3)</h3>
                 <p className="text-[11px] text-[#64748B]">
-                  Tích hợp mã nguồn mở CIT Voice Studio (Apache-2.0 · 27 giọng 3 miền Bắc - Trung - Nam + dự phòng AI Piper TTS Offline)
+                  Sử dụng toàn bộ mã nguồn mở CIT Voice Studio (Apache-2.0 · 27 giọng 3 miền Bắc - Trung - Nam + Nhân bản giọng thật Zero-Shot)
                 </p>
               </div>
             </div>
@@ -389,7 +437,7 @@ export function SettingsPanel({
               <div>
                 <label className="block text-xs font-semibold text-[#334155] mb-1.5">Động cơ tổng hợp giọng</label>
                 <div className="px-3 py-2 rounded-xl bg-[#F0FDF9] border border-[#CCFBF1] text-xs font-bold text-[#0F766E]">
-                  CIT Voice Studio (VieNeu-TTS v3 Turbo · Dự phòng Piper Offline)
+                  CIT Voice Studio (VieNeu-TTS v3 Turbo · 48kHz)
                 </div>
               </div>
 
@@ -460,7 +508,7 @@ export function SettingsPanel({
                 >
                   {citHealth?.ready
                     ? `Đã kết nối: ${citHealth.engine} (${citHealth.device.toUpperCase()})`
-                    : 'Đang dùng động cơ VieNeu-TTS v3 & Piper tích hợp sẵn'}
+                    : 'Đang dùng động cơ CIT Voice Studio (VieNeu-TTS v3 Turbo) tích hợp sẵn'}
                 </span>
               </div>
 
@@ -502,221 +550,13 @@ export function SettingsPanel({
           </div>
         </section>
 
-        {/* 2B. TĂNG TỐC GPU TÍCH HỢP SẴN TRONG APP (CẢ CARD TÍCH HỢP & CARD RỜI) */}
-        <section className="lg:col-span-12 bg-white border border-[#E2E8F0] rounded-2xl p-5 space-y-4 shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#EEF2F6]">
-            <div className="flex items-center gap-2.5">
-              <span className="w-9 h-9 rounded-xl bg-[#ECFDF5] text-[#059669] flex items-center justify-center">
-                <Cpu className="w-4 h-4" />
-              </span>
-              <div>
-                <h3 className="text-sm font-bold text-[#0F172A]">
-                  Tự động bật GPU tích hợp sẵn (Card tích hợp &amp; Card rời)
-                </h3>
-                <p className="text-[11px] text-[#64748B]">
-                  Tự động kích hoạt khi mở ứng dụng — hỗ trợ WebGPU trình duyệt &amp; GPU máy tính (NVIDIA CUDA · DirectML Intel/AMD · Apple CoreML)
-                </p>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {embeddedGpu?.canManageLocally && (
-                <>
-                  {embeddedGpu.ready ? (
-                    <button
-                      type="button"
-                      disabled={checkingGpu}
-                      onClick={handleStopEmbeddedGpu}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#B91C1C] text-xs font-bold cursor-pointer disabled:opacity-60"
-                    >
-                      <Square className="w-3.5 h-3.5" />
-                      <span>Tắt tạm GPU</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={
-                        checkingGpu ||
-                        embeddedGpu.state === 'installing' ||
-                        embeddedGpu.state === 'starting'
-                      }
-                      onClick={() => handleStartEmbeddedGpu(gpuConfig.gpuMode, false)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#059669] hover:bg-[#047857] text-white text-xs font-bold cursor-pointer transition-colors disabled:opacity-60"
-                    >
-                      <Play className="w-3.5 h-3.5" />
-                      <span>
-                        {embeddedGpu.state === 'installing' || embeddedGpu.state === 'starting'
-                          ? 'Đang tự bật GPU...'
-                          : 'Bật lại GPU ngay'}
-                      </span>
-                    </button>
-                  )}
-                </>
-              )}
-
-              <button
-                type="button"
-                disabled={checkingGpu}
-                onClick={() => refreshGpuHealth(true, gpuConfig.url)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] hover:bg-white text-xs font-bold text-[#0F172A] cursor-pointer disabled:opacity-60"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${checkingGpu ? 'animate-spin' : ''}`} />
-                <span>Kiểm tra GPU</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-            <div className="lg:col-span-7 space-y-3">
-              {/* Trạng thái động cơ GPU phần cứng */}
-              <div
-                className={`rounded-xl border p-3.5 text-xs ${
-                  embeddedGpu?.ready || (gpuHealth?.reachable && gpuHealth.ready)
-                    ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]'
-                    : embeddedGpu?.state === 'installing' ||
-                      embeddedGpu?.state === 'starting' ||
-                      gpuHealth?.loading
-                    ? 'bg-[#FFFBEB] border-[#FDE68A] text-[#92400E]'
-                    : embeddedGpu?.state === 'error'
-                    ? 'bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]'
-                    : 'bg-[#F8FAFC] border-[#E2E8F0] text-[#334155]'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2 font-bold">
-                  <span className="inline-flex items-center gap-1.5">
-                    <Zap className="w-3.5 h-3.5 shrink-0" />
-                    {embeddedGpu?.ready || (gpuHealth?.reachable && gpuHealth.ready)
-                      ? `GPU đã tự động bật: ${embeddedGpu?.activeGpuName || gpuHealth?.gpuName}`
-                      : embeddedGpu?.state === 'installing' || embeddedGpu?.state === 'starting'
-                      ? `Đang tự động khởi chạy GPU: ${embeddedGpu.phaseMessage}`
-                      : embeddedGpu?.state === 'error'
-                      ? embeddedGpu.error || embeddedGpu.phaseMessage
-                      : embeddedGpu?.canManageLocally
-                      ? embeddedGpu.autoEnabled === false
-                        ? 'GPU đang tạm tắt (bấm "Bật lại GPU ngay" để tự bật trở lại mỗi khi mở app)'
-                        : 'Đang chuẩn bị tự động bật GPU tích hợp & card rời...'
-                      : webGpuInfo?.supported
-                      ? 'Đã tự động bật WebGPU trình duyệt (Card tích hợp & Card rời)'
-                      : 'Đang dùng tăng tốc WASM SIMD tích hợp'}
-                  </span>
-                </div>
-
-                {(embeddedGpu?.state === 'installing' || embeddedGpu?.state === 'starting') && (
-                  <div className="mt-2.5 w-full h-2 rounded-full bg-white/80 overflow-hidden border border-[#FDE68A]">
-                    <div
-                      className="h-full bg-[#D97706] transition-all duration-300"
-                      style={{ width: `${Math.max(8, embeddedGpu.progressPercent || 15)}%` }}
-                    />
-                  </div>
-                )}
-
-                {(embeddedGpu?.ready || (gpuHealth?.reachable && gpuHealth.ready)) && (
-                  <p className="mt-1 text-[11px] opacity-90">
-                    Trình tăng tốc:{' '}
-                    <strong>{embeddedGpu?.activeBackend || gpuHealth?.backend}</strong>
-                    {(embeddedGpu?.detectedGpus?.length || gpuHealth?.gpus?.length) ? (
-                      <>
-                        {' · '}GPU phát hiện:{' '}
-                        {(embeddedGpu?.detectedGpus?.length
-                          ? embeddedGpu.detectedGpus
-                          : gpuHealth?.gpus || []
-                        )
-                          .map((g) => `${g.name} [${g.kind === 'discrete' ? 'Card rời' : 'Tích hợp'}]`)
-                          .join(', ')}
-                      </>
-                    ) : null}
-                  </p>
-                )}
-
-                {!embeddedGpu?.ready &&
-                  !(gpuHealth?.reachable && gpuHealth.ready) &&
-                  embeddedGpu?.state !== 'installing' &&
-                  embeddedGpu?.state !== 'starting' && (
-                    <p className="mt-1 text-[11px] text-[#64748B]">
-                      {embeddedGpu?.canManageLocally
-                        ? 'Ứng dụng luôn tự động nhận diện và kích hoạt card rời NVIDIA (CUDA) hoặc card tích hợp Intel/AMD (DirectML) ngay khi mở app, không cần thao tác thủ công.'
-                        : 'Bản web đã tự động bật WebGPU của trình duyệt. Khi chạy bản phần mềm Windows (.exe), GPU phần cứng CUDA/DirectML cũng sẽ tự động cài và tự bật ngầm ngay khi mở app.'}
-                    </p>
-                  )}
-              </div>
-
-              {/* Phần cứng GPU phát hiện trực tiếp bởi WebGPU trình duyệt */}
-              <div className="rounded-xl border border-[#E2E8F0] bg-[#FAFBFD] p-3 text-[11px] text-[#475569] space-y-1">
-                <div className="font-semibold text-[#0F172A]">
-                  WebGPU tích hợp sẵn trên trình duyệt:{' '}
-                  <span className={webGpuInfo?.supported ? 'text-[#059669]' : 'text-[#64748B]'}>
-                    {webGpuInfo?.supported ? 'Đang hoạt động' : 'Dự phòng WASM SIMD'}
-                  </span>
-                </div>
-                {webGpuInfo?.supported && webGpuInfo.adapters.length > 0 && (
-                  <div className="text-[#475569]">
-                    GPU nhận diện:{' '}
-                    {webGpuInfo.adapters
-                      .map((a) => `${a.name} (${a.kind === 'discrete' ? 'Hiệu năng cao / Rời' : 'Tích hợp'})`)
-                      .join(' · ')}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <div className="lg:col-span-5 space-y-2.5">
-              <div>
-                <label className="block text-[11px] font-semibold text-[#334155] mb-1">
-                  Chọn loại GPU ưu tiên (Card tích hợp / Card rời)
-                </label>
-                <select
-                  value={gpuConfig.gpuMode}
-                  onChange={(e) => {
-                    const nextMode = e.target.value as GpuPreferenceMode;
-                    updateGpuCfg({ gpuMode: nextMode });
-                    if (embeddedGpu?.canManageLocally && embeddedGpu.ready) {
-                      void handleStartEmbeddedGpu(nextMode, true);
-                    }
-                  }}
-                  className="w-full px-3 py-2 text-xs font-semibold rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] text-[#0F172A]"
-                >
-                  <option value="auto">Tự động (Card rời + Card tích hợp)</option>
-                  <option value="discrete">Ưu tiên Card rời (NVIDIA / AMD RX)</option>
-                  <option value="integrated">Ưu tiên Card tích hợp (Intel UHD/Iris Xe, AMD iGPU)</option>
-                  <option value="cpu">Chỉ dùng CPU đa luồng</option>
-                </select>
-              </div>
-
-              <label className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] cursor-pointer text-xs font-semibold text-[#334155]">
-                <span>Tự động ưu tiên GPU máy tính cho giọng nhân bản</span>
-                <input
-                  type="checkbox"
-                  checked={gpuConfig.enabled}
-                  onChange={(e) => updateGpuCfg({ enabled: e.target.checked })}
-                  className="w-4 h-4 accent-[#059669]"
-                />
-              </label>
-
-              <label className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] cursor-pointer text-xs font-semibold text-[#334155]">
-                <span>Dùng GPU máy tính cho cả 10 giọng thường</span>
-                <input
-                  type="checkbox"
-                  checked={gpuConfig.useForAllVoices}
-                  onChange={(e) => updateGpuCfg({ useForAllVoices: e.target.checked })}
-                  className="w-4 h-4 accent-[#059669]"
-                />
-              </label>
-
-              {!embeddedGpu?.canManageLocally && (
-                <div className="pt-0.5 text-[11px] text-[#64748B] flex items-center justify-between gap-2">
-                  <span>Muốn nối GPU máy tính từ bản Web?</span>
-                  <a
-                    href="/api/local-gpu-engine/download"
-                    download="Bo_Tang_Toc_GPU_Giong_Noi.zip"
-                    className="font-bold text-[#059669] hover:text-[#047857] underline"
-                  >
-                    Tải cầu nối GPU
-                  </a>
-                </div>
-              )}
-            </div>
-          </div>
-        </section>
+        {/* 2B. TỪ ĐIỂN PHÁT ÂM — QUY ĐỊNH CÁC TỪ ĐỌC NHƯ THẾ NÀO */}
+        <div className="lg:col-span-12">
+          <PronunciationDictPanel
+            entries={citDictEntries}
+            onChange={onCitDictEntriesChange}
+          />
+        </div>
 
         {/* 3. CÀI ĐẶT PHÒNG THU & NHẮC LỊCH PHÁT TIN */}
         <section className="lg:col-span-6 bg-white border border-[#E2E8F0] rounded-2xl p-5 space-y-4 shadow-xs">

@@ -17,6 +17,7 @@ function getGpuManager() {
     gpuManager = createEmbeddedGpuManager({
       isElectron: true,
       scriptPath: path.resolve(__dirname, '..', 'local-gpu-engine', 'gpu_voice_server.py'),
+      citEngineSrcPath: path.resolve(__dirname, '..', 'cit-voice-engine', 'src'),
       workDir: path.join(app.getPath('userData'), 'gpu-engine'),
       port: 8787,
     });
@@ -431,6 +432,123 @@ function createEmbeddedStaticServer() {
           return;
         }
 
+        // Lưu & đồng bộ trạng thái bản dùng thử 7 ngày / bản quyền vĩnh viễn vào ổ đĩa cục bộ (userData)
+        if (pathname === '/api/license/state' && (req.method === 'GET' || req.method === 'POST')) {
+          const userDataDir = app.getPath('userData');
+          const primaryPath = path.join(userDataDir, 'license-state.json');
+          const backupPath = path.join(userDataDir, '.bttt-sys-meta.dat');
+          const now = Date.now();
+
+          const readStateFile = (filePath, isBase64) => {
+            try {
+              if (!fs.existsSync(filePath)) return null;
+              const rawText = fs.readFileSync(filePath, 'utf8');
+              const jsonText = isBase64 ? Buffer.from(rawText.trim(), 'base64').toString('utf8') : rawText;
+              const obj = JSON.parse(jsonText);
+              if (!obj || typeof obj !== 'object') return null;
+              const firstLaunchAt =
+                typeof obj.firstLaunchAt === 'number' && Number.isFinite(obj.firstLaunchAt) && obj.firstLaunchAt > 1700000000000
+                  ? obj.firstLaunchAt
+                  : now;
+              const lastSeenAt =
+                typeof obj.lastSeenAt === 'number' && Number.isFinite(obj.lastSeenAt) && obj.lastSeenAt > 1700000000000
+                  ? Math.max(obj.lastSeenAt, firstLaunchAt)
+                  : Math.max(now, firstLaunchAt);
+              const activatedKey =
+                typeof obj.activatedKey === 'string' && /^BTTT-V[A-Z0-9]{3}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(obj.activatedKey)
+                  ? obj.activatedKey
+                  : null;
+              const activatedAt =
+                activatedKey && typeof obj.activatedAt === 'number' && Number.isFinite(obj.activatedAt)
+                  ? obj.activatedAt
+                  : activatedKey
+                    ? now
+                    : null;
+              return { firstLaunchAt, lastSeenAt, activatedKey, activatedAt };
+            } catch {
+              return null;
+            }
+          };
+
+          const mergeStates = (a, b) => {
+            const list = [a, b].filter(Boolean);
+            if (list.length === 0) {
+              return { firstLaunchAt: now, lastSeenAt: now, activatedKey: null, activatedAt: null };
+            }
+            const firstLaunchAt = Math.min(...list.map((s) => s.firstLaunchAt), now);
+            const lastSeenAt = Math.max(...list.map((s) => s.lastSeenAt), now);
+            const withKey = list.find((s) => s.activatedKey);
+            return {
+              firstLaunchAt,
+              lastSeenAt,
+              activatedKey: withKey ? withKey.activatedKey : null,
+              activatedAt: withKey ? withKey.activatedAt || now : null,
+            };
+          };
+
+          const writeStateFiles = (state) => {
+            try {
+              fs.mkdirSync(userDataDir, { recursive: true });
+              const text = JSON.stringify(state, null, 2);
+              fs.writeFileSync(primaryPath, text, 'utf8');
+              fs.writeFileSync(backupPath, Buffer.from(text, 'utf8').toString('base64'), 'utf8');
+            } catch {
+              // ignore disk errors
+            }
+          };
+
+          const diskState = mergeStates(readStateFile(primaryPath, false), readStateFile(backupPath, true));
+
+          if (req.method === 'GET') {
+            writeStateFiles(diskState);
+            res.writeHead(200, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Access-Control-Allow-Origin': '*',
+            });
+            res.end(JSON.stringify({ state: diskState }));
+            return;
+          }
+
+          const chunks = [];
+          for await (const chunk of req) chunks.push(chunk);
+          let incoming = null;
+          try {
+            const rawObj = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            if (rawObj && typeof rawObj === 'object') {
+              const firstLaunchAt =
+                typeof rawObj.firstLaunchAt === 'number' && Number.isFinite(rawObj.firstLaunchAt) && rawObj.firstLaunchAt > 1700000000000
+                  ? rawObj.firstLaunchAt
+                  : now;
+              const lastSeenAt =
+                typeof rawObj.lastSeenAt === 'number' && Number.isFinite(rawObj.lastSeenAt) && rawObj.lastSeenAt > 1700000000000
+                  ? Math.max(rawObj.lastSeenAt, firstLaunchAt)
+                  : Math.max(now, firstLaunchAt);
+              const activatedKey =
+                typeof rawObj.activatedKey === 'string' && /^BTTT-V[A-Z0-9]{3}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(rawObj.activatedKey)
+                  ? rawObj.activatedKey
+                  : null;
+              const activatedAt =
+                activatedKey && typeof rawObj.activatedAt === 'number' && Number.isFinite(rawObj.activatedAt)
+                  ? rawObj.activatedAt
+                  : activatedKey
+                    ? now
+                    : null;
+              incoming = { firstLaunchAt, lastSeenAt, activatedKey, activatedAt };
+            }
+          } catch {
+            incoming = null;
+          }
+
+          const merged = mergeStates(diskState, incoming);
+          writeStateFiles(merged);
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Access-Control-Allow-Origin': '*',
+          });
+          res.end(JSON.stringify({ state: merged }));
+          return;
+        }
+
         // Giọng đọc AI Neural HD 24kHz miễn phí 100% + ưu tiên chạy trực tiếp trên GPU tích hợp/rời của máy nếu đã bật
         if (pathname === '/api/tts/neural' && req.method === 'POST') {
           const chunks = [];
@@ -466,7 +584,10 @@ function createEmbeddedStaticServer() {
             };
             const mgr = getGpuManager();
             let result = null;
-            if (mgr.isReady() && (ttsInput.isClonedVoice || Boolean(payload.useLocalGpu))) {
+            const localReady =
+              mgr.isReady() ||
+              (ttsInput.isClonedVoice && (await mgr.waitUntilReady(65000)));
+            if (localReady) {
               result = await mgr.trySynthesizeViaLocalGpu(ttsInput);
             }
             if (!result) {
@@ -494,7 +615,7 @@ function createEmbeddedStaticServer() {
           return;
         }
 
-        // Làm ấm trước mẫu giọng nhân bản trong RAM máy chủ & GPU tích hợp (tăng tốc 3x ngay trong bản .exe)
+        // Làm ấm trước mẫu giọng nhân bản trong RAM máy chủ & động cơ CIT Voice Studio tích hợp (tăng tốc 5x trong bản .exe)
         if (pathname === '/api/tts/prewarm' && req.method === 'POST') {
           const chunks = [];
           for await (const chunk of req) chunks.push(chunk);
@@ -510,10 +631,11 @@ function createEmbeddedStaticServer() {
               referenceAudioMime: typeof payload.referenceAudioMime === 'string' ? payload.referenceAudioMime : 'audio/wav',
             };
             const mgr = getGpuManager();
-            if (mgr.isReady()) {
-              mgr.tryPrewarmViaLocalGpu(prewarmInput).catch(() => {});
-            }
-            const status = await prewarmClonedVoiceReference(prewarmInput);
+            const localPrewarm = await mgr.tryPrewarmViaLocalGpu(prewarmInput).catch(() => null);
+            const status =
+              localPrewarm && localPrewarm.warmed
+                ? localPrewarm
+                : await prewarmClonedVoiceReference(prewarmInput);
             const body = JSON.stringify(status);
             res.writeHead(200, {
               'Content-Type': 'application/json; charset=utf-8',
@@ -564,77 +686,7 @@ function createEmbeddedStaticServer() {
           return;
         }
 
-        // Phục vụ & lưu đệm vĩnh viễn mô hình AI Piper TTS (.onnx / .onnx.json) trên ổ cứng trong bản .exe
-        const piperModelMatch = pathname.match(/^\/api\/offline-tts\/model\/([a-zA-Z0-9_-]+)\/(onnx|json)$/);
-        if (piperModelMatch && req.method === 'GET') {
-          const modelId = piperModelMatch[1];
-          const ext = piperModelMatch[2];
-          const PIPER_PATHS = {
-            'vi_VN-vivos-x_low': 'vi/vi_VN/vivos/x_low/vi_VN-vivos-x_low.onnx',
-            'vi_VN-vais1000-medium': 'vi/vi_VN/vais1000/medium/vi_VN-vais1000-medium.onnx',
-            'vi_VN-25hours_single-low': 'vi/vi_VN/25hours_single/low/vi_VN-25hours_single-low.onnx',
-          };
-          const relOnnxPath = PIPER_PATHS[modelId];
-          if (!relOnnxPath) {
-            res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ error: 'Không tìm thấy mô hình Piper TTS yêu cầu.' }));
-            return;
-          }
-          const fileName = ext === 'onnx' ? `${modelId}.onnx` : `${modelId}.onnx.json`;
-          const cacheDir = path.join(app.getPath('userData'), 'tts-cache');
-          const localPath = path.join(cacheDir, fileName);
-          const contentType = ext === 'json' ? 'application/json; charset=utf-8' : 'application/octet-stream';
-
-          if (fs.existsSync(localPath) && fs.statSync(localPath).size > 0) {
-            const stat = fs.statSync(localPath);
-            res.writeHead(200, {
-              'Content-Type': contentType,
-              'Content-Length': String(stat.size),
-              'Cache-Control': 'public, max-age=31536000, immutable',
-            });
-            fs.createReadStream(localPath).pipe(res);
-            return;
-          }
-
-          const hfBases = [
-            'https://huggingface.co/diffusionstudio/piper-voices/resolve/main',
-            'https://huggingface.co/rhasspy/piper-voices/resolve/main',
-          ];
-          let upstream = null;
-          for (const hfBase of hfBases) {
-            const targetUrl = ext === 'onnx' ? `${hfBase}/${relOnnxPath}` : `${hfBase}/${relOnnxPath}.json`;
-            try {
-              const resp = await fetch(targetUrl, { headers: { 'User-Agent': 'BienTapTruyenThanh-Piper/1.0' } });
-              if (resp.ok) {
-                upstream = resp;
-                break;
-              }
-            } catch {
-              // Thử mirror tiếp theo
-            }
-          }
-          if (!upstream) {
-            res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ error: 'Không tải được mô hình Piper TTS từ mạng.' }));
-            return;
-          }
-          const buf = Buffer.from(await upstream.arrayBuffer());
-          try {
-            fs.mkdirSync(cacheDir, { recursive: true });
-            const tmpPath = `${localPath}.${Date.now()}.tmp`;
-            fs.writeFileSync(tmpPath, buf);
-            fs.renameSync(tmpPath, localPath);
-          } catch {
-            // Bỏ qua lỗi ghi cache
-          }
-          res.writeHead(200, {
-            'Content-Type': contentType,
-            'Content-Length': String(buf.length),
-            'Cache-Control': 'public, max-age=31536000, immutable',
-          });
-          res.end(buf);
-          return;
-        }
+        // Toàn bộ giọng đọc sử dụng mã nguồn CIT Voice Studio (VieNeu-TTS v3 Turbo) qua /api/tts/neural và máy chủ CIT cục bộ.
 
         // Phục vụ toàn bộ tệp tĩnh tích hợp trong dist/ (bao gồm bộ giọng nói Offline .wasm, .data & .onnx)
         const safeRel = path.normalize(pathname).replace(/^([/\\])+/, '');

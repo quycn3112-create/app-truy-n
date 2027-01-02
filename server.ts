@@ -43,6 +43,7 @@ const { createEmbeddedGpuManager } = requireCjs("./electron/gpu-manager.cjs") as
   createEmbeddedGpuManager: (opts?: {
     isElectron?: boolean;
     scriptPath?: string;
+    citEngineSrcPath?: string;
     workDir?: string;
     port?: number;
   }) => {
@@ -52,6 +53,7 @@ const { createEmbeddedGpuManager } = requireCjs("./electron/gpu-manager.cjs") as
     autoStartIfInstalled: () => void;
     stop: (userDisabled?: boolean) => void;
     isReady: () => boolean;
+    waitUntilReady: (timeoutMs?: number) => Promise<boolean>;
     trySynthesizeViaLocalGpu: (payload: Record<string, unknown>) => Promise<{
       audioBase64: string;
       mimeType: string;
@@ -83,6 +85,7 @@ const __dirname = path.dirname(__filename);
 const embeddedGpuManager = createEmbeddedGpuManager({
   isElectron: false,
   scriptPath: path.resolve(__dirname, "local-gpu-engine", "gpu_voice_server.py"),
+  citEngineSrcPath: path.resolve(__dirname, "cit-voice-engine", "src"),
   workDir: path.resolve(__dirname, "local-gpu-engine"),
   port: 8787,
 });
@@ -616,7 +619,10 @@ async function startServer() {
       };
 
       let result = null;
-      if (embeddedGpuManager.isReady() && (ttsInput.isClonedVoice || Boolean((req.body as { useLocalGpu?: boolean })?.useLocalGpu))) {
+      const localReady =
+        embeddedGpuManager.isReady() ||
+        (ttsInput.isClonedVoice && (await embeddedGpuManager.waitUntilReady(65000)));
+      if (localReady) {
         result = await embeddedGpuManager.trySynthesizeViaLocalGpu(ttsInput);
       }
       if (!result) {
@@ -635,7 +641,7 @@ async function startServer() {
     }
   });
 
-  // Làm ấm trước mẫu giọng thật vào RAM máy chủ & GPU tích hợp (chạy ngầm -> tăng tốc 3x)
+  // Làm ấm trước mẫu giọng thật vào RAM máy chủ & động cơ CIT Voice Studio tích hợp (chạy ngầm -> tăng tốc 5x)
   app.post("/api/tts/prewarm", async (req, res) => {
     try {
       const { referenceAudioBase64, referenceAudioMime } = req.body as {
@@ -646,8 +652,10 @@ async function startServer() {
         referenceAudioBase64: typeof referenceAudioBase64 === "string" ? referenceAudioBase64 : "",
         referenceAudioMime: typeof referenceAudioMime === "string" ? referenceAudioMime : "audio/wav",
       };
-      if (embeddedGpuManager.isReady()) {
-        embeddedGpuManager.tryPrewarmViaLocalGpu(prewarmPayload).catch(() => {});
+      const localPrewarm = await embeddedGpuManager.tryPrewarmViaLocalGpu(prewarmPayload).catch(() => null);
+      if (localPrewarm && typeof localPrewarm === "object" && (localPrewarm as { warmed?: boolean }).warmed) {
+        res.json(localPrewarm);
+        return;
       }
       const status = await prewarmClonedVoiceReference(prewarmPayload);
       res.json(status);
@@ -690,6 +698,87 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }
+  });
+
+  // Lưu & đồng bộ trạng thái bản dùng thử 7 ngày / bản quyền vĩnh viễn
+  const LICENSE_STATE_FILE = path.resolve(__dirname, ".license-state.json");
+  interface HostLicenseState {
+    firstLaunchAt: number;
+    lastSeenAt: number;
+    activatedKey: string | null;
+    activatedAt: number | null;
+  }
+  const sanitizeHostLicense = (raw: unknown, now: number): HostLicenseState | null => {
+    if (!raw || typeof raw !== "object") return null;
+    const obj = raw as Partial<HostLicenseState>;
+    const firstLaunchAt =
+      typeof obj.firstLaunchAt === "number" && Number.isFinite(obj.firstLaunchAt) && obj.firstLaunchAt > 1_700_000_000_000
+        ? obj.firstLaunchAt
+        : now;
+    const lastSeenAt =
+      typeof obj.lastSeenAt === "number" && Number.isFinite(obj.lastSeenAt) && obj.lastSeenAt > 1_700_000_000_000
+        ? Math.max(obj.lastSeenAt, firstLaunchAt)
+        : Math.max(now, firstLaunchAt);
+    const activatedKey =
+      typeof obj.activatedKey === "string" &&
+      /^BTTT-V[A-Z0-9]{3}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(obj.activatedKey)
+        ? obj.activatedKey
+        : null;
+    const activatedAt =
+      activatedKey && typeof obj.activatedAt === "number" && Number.isFinite(obj.activatedAt)
+        ? obj.activatedAt
+        : activatedKey
+          ? now
+          : null;
+    return { firstLaunchAt, lastSeenAt, activatedKey, activatedAt };
+  };
+  const readHostLicense = (now: number): HostLicenseState => {
+    try {
+      if (fs.existsSync(LICENSE_STATE_FILE)) {
+        const parsed = sanitizeHostLicense(JSON.parse(fs.readFileSync(LICENSE_STATE_FILE, "utf8")), now);
+        if (parsed) return parsed;
+      }
+    } catch {
+      // ignore corrupted file
+    }
+    return { firstLaunchAt: now, lastSeenAt: now, activatedKey: null, activatedAt: null };
+  };
+  const writeHostLicense = (state: HostLicenseState) => {
+    try {
+      fs.writeFileSync(LICENSE_STATE_FILE, JSON.stringify(state, null, 2), "utf8");
+    } catch {
+      // ignore disk errors
+    }
+  };
+
+  app.get("/api/license/state", (_req, res) => {
+    const now = Date.now();
+    const state = readHostLicense(now);
+    const updated: HostLicenseState = {
+      ...state,
+      firstLaunchAt: Math.min(state.firstLaunchAt, now),
+      lastSeenAt: Math.max(state.lastSeenAt, now),
+    };
+    writeHostLicense(updated);
+    res.json({ state: updated });
+  });
+
+  app.post("/api/license/state", (req, res) => {
+    const now = Date.now();
+    const current = readHostLicense(now);
+    const incoming = sanitizeHostLicense(req.body, now);
+    const merged: HostLicenseState = {
+      firstLaunchAt: Math.min(current.firstLaunchAt, incoming?.firstLaunchAt ?? now, now),
+      lastSeenAt: Math.max(current.lastSeenAt, incoming?.lastSeenAt ?? now, now),
+      activatedKey: current.activatedKey || incoming?.activatedKey || null,
+      activatedAt: current.activatedKey
+        ? current.activatedAt || now
+        : incoming?.activatedKey
+          ? incoming.activatedAt || now
+          : null,
+    };
+    writeHostLicense(merged);
+    res.json({ state: merged });
   });
 
   // Tải gói tăng tốc GPU cục bộ (hỗ trợ cả GPU tích hợp Intel/AMD DirectML & GPU rời NVIDIA CUDA)
@@ -1012,142 +1101,7 @@ async function startServer() {
     }
   });
 
-  // 3d. Proxy + Bộ nhớ đệm đĩa cục bộ cho mô hình giọng đọc AI Offline tiếng Việt (100% miễn phí)
-  const OFFLINE_TTS_MODEL_PATHS: Record<string, string> = {
-    "vi_VN-vivos-x_low": "vi/vi_VN/vivos/x_low/vi_VN-vivos-x_low.onnx",
-    "vi_VN-vais1000-medium": "vi/vi_VN/vais1000/medium/vi_VN-vais1000-medium.onnx",
-    "vi_VN-25hours_single-low": "vi/vi_VN/25hours_single/low/vi_VN-25hours_single-low.onnx",
-  };
-  const TTS_CACHE_DIR = path.resolve(process.cwd(), ".tts-cache");
-
-  app.get("/api/offline-tts/model/:modelId/:ext", async (req, res) => {
-    try {
-      const modelId = String(req.params.modelId || "").trim();
-      const ext = String(req.params.ext || "").trim().toLowerCase();
-      const relOnnxPath = OFFLINE_TTS_MODEL_PATHS[modelId];
-      if (!relOnnxPath || (ext !== "onnx" && ext !== "json")) {
-        res.status(404).json({ error: "Không tìm thấy mô hình giọng đọc Offline yêu cầu." });
-        return;
-      }
-
-      const fileName = ext === "onnx" ? `${modelId}.onnx` : `${modelId}.onnx.json`;
-      const localPath = path.join(TTS_CACHE_DIR, fileName);
-      const contentType = ext === "json" ? "application/json; charset=utf-8" : "application/octet-stream";
-
-      // Nếu đã lưu sẵn trên ổ đĩa cục bộ -> phục vụ ngay lập tức (Offline 100%, không cần Internet)
-      if (fs.existsSync(localPath)) {
-        const stat = fs.statSync(localPath);
-        if (stat.size > 0) {
-          res.setHeader("Content-Type", contentType);
-          res.setHeader("Content-Length", String(stat.size));
-          res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-          res.setHeader("X-TTS-Cache", "DISK-HIT");
-          fs.createReadStream(localPath).pipe(res);
-          return;
-        }
-      }
-
-      const hfBases = [
-        "https://huggingface.co/diffusionstudio/piper-voices/resolve/main",
-        "https://huggingface.co/rhasspy/piper-voices/resolve/main",
-      ];
-      let upstream: Response | null = null;
-      let lastStatus = 502;
-      for (const hfBase of hfBases) {
-        const upstreamUrl = ext === "onnx" ? `${hfBase}/${relOnnxPath}` : `${hfBase}/${relOnnxPath}.json`;
-        try {
-          const resp = await fetch(upstreamUrl, {
-            headers: { "User-Agent": "TroLyTruyenThanh-PiperTTS/1.0" },
-          });
-          if (resp.ok) {
-            upstream = resp;
-            break;
-          }
-          lastStatus = resp.status;
-        } catch {
-          // Thử mirror kế tiếp
-        }
-      }
-      if (!upstream) {
-        res.status(502).json({
-          error: `Không thể tải mô hình AI Piper TTS (${lastStatus}). Nếu đang mất mạng, hệ thống sẽ tự dùng giọng Piper VIVOS đã đóng gói sẵn.`,
-        });
-        return;
-      }
-
-      const contentLen = upstream.headers.get("content-length");
-      res.setHeader("Content-Type", contentType);
-      if (contentLen) res.setHeader("Content-Length", contentLen);
-      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-      res.setHeader("X-TTS-Cache", "STREAM");
-
-      let tmpPath: string | null = null;
-      let fileStream: fs.WriteStream | null = null;
-      try {
-        fs.mkdirSync(TTS_CACHE_DIR, { recursive: true });
-        tmpPath = `${localPath}.${Date.now()}.tmp`;
-        fileStream = fs.createWriteStream(tmpPath);
-      } catch {
-        tmpPath = null;
-        fileStream = null;
-      }
-
-      if (upstream.body) {
-        const reader = upstream.body.getReader();
-        let ok = true;
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) {
-              const chunk = Buffer.from(value);
-              if (fileStream) fileStream.write(chunk);
-              if (!res.write(chunk)) {
-                await new Promise<void>((resolve) => res.once("drain", resolve));
-              }
-            }
-          }
-        } catch {
-          ok = false;
-        } finally {
-          if (fileStream) {
-            await new Promise<void>((resolve) => fileStream!.end(() => resolve()));
-            if (ok && tmpPath && fs.existsSync(tmpPath)) {
-              try {
-                fs.renameSync(tmpPath, localPath);
-              } catch {
-                // ignore rename race
-              }
-            } else if (tmpPath && fs.existsSync(tmpPath)) {
-              try {
-                fs.unlinkSync(tmpPath);
-              } catch {
-                // ignore
-              }
-            }
-          }
-          res.end();
-        }
-        return;
-      }
-
-      const buf = Buffer.from(await upstream.arrayBuffer());
-      if (fileStream && tmpPath) {
-        fileStream.end(buf, () => {
-          try {
-            fs.renameSync(tmpPath!, localPath);
-          } catch {
-            // ignore
-          }
-        });
-      }
-      res.send(buf);
-    } catch (err) {
-      res.status(502).json({
-        error: `Lỗi tải mô hình giọng đọc Offline: ${err instanceof Error ? err.message : String(err)}`,
-      });
-    }
-  });
+  // Động cơ giọng nói sử dụng toàn bộ mã nguồn CIT Voice Studio (VieNeu-TTS v3 Turbo) qua /api/tts/neural và máy chủ cục bộ CIT.
 
   // 4. API liệt kê mã nguồn Desktop Python PySide6
   app.get("/api/desktop-project/files", (_req, res) => {

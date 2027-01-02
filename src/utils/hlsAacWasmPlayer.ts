@@ -227,17 +227,32 @@ export async function startWasmHlsAacRadio(params: {
   gainNode.gain.value = Math.max(0, Math.min(1, initialVolume01));
   gainNode.connect(audioCtx.destination);
 
-  let decoder: AACDecoder = new AACDecoder();
+  let decoder: AACDecoder | null = new AACDecoder();
   await decoder.ready;
+  let isDecoding = false;
+  let pendingFree = false;
 
-  const recreateDecoder = async () => {
+  const safeFreeDecoder = (inst: AACDecoder | null) => {
+    if (!inst) return;
     try {
-      decoder.free();
+      inst.free();
     } catch {
       // ignore
     }
-    decoder = new AACDecoder();
-    await decoder.ready;
+  };
+
+  const recreateDecoder = async () => {
+    const old = decoder;
+    decoder = null;
+    safeFreeDecoder(old);
+    if (stopped) return;
+    const fresh = new AACDecoder();
+    await fresh.ready;
+    if (stopped) {
+      safeFreeDecoder(fresh);
+      return;
+    }
+    decoder = fresh;
   };
 
   let stopped = false;
@@ -283,10 +298,12 @@ export async function startWasmHlsAacRadio(params: {
       }
     }
     scheduledSources.clear();
-    try {
-      decoder.free();
-    } catch {
-      // ignore
+    if (isDecoding) {
+      pendingFree = true;
+    } else {
+      const old = decoder;
+      decoder = null;
+      safeFreeDecoder(old);
     }
     audioCtx.close().catch(() => {});
   };
@@ -385,21 +402,38 @@ export async function startWasmHlsAacRadio(params: {
     const frames = splitAdtsFrames(adtsBytes);
     const batches: Uint8Array[] = [];
     if (frames.length > 0) {
-      const FRAMES_PER_BATCH = 16;
-      for (let i = 0; i < frames.length; i += FRAMES_PER_BATCH) {
-        const slice = frames.slice(i, i + FRAMES_PER_BATCH);
-        let len = 0;
-        for (const f of slice) len += f.byteLength;
-        const merged = new Uint8Array(len);
+      const MAX_FRAMES_PER_BATCH = 8;
+      const MAX_BYTES_PER_BATCH = 6144;
+      let curSlice: Uint8Array[] = [];
+      let curLen = 0;
+
+      const flushSlice = () => {
+        if (curSlice.length === 0 || curLen <= 0) return;
+        const merged = new Uint8Array(curLen);
         let off = 0;
-        for (const f of slice) {
+        for (const f of curSlice) {
           merged.set(f, off);
           off += f.byteLength;
         }
         batches.push(merged);
+        curSlice = [];
+        curLen = 0;
+      };
+
+      for (const f of frames) {
+        if (f.byteLength > MAX_BYTES_PER_BATCH) continue;
+        if (
+          curSlice.length >= MAX_FRAMES_PER_BATCH ||
+          (curSlice.length > 0 && curLen + f.byteLength > MAX_BYTES_PER_BATCH)
+        ) {
+          flushSlice();
+        }
+        curSlice.push(f);
+        curLen += f.byteLength;
       }
-    } else if (adtsBytes.byteLength <= 16384) {
-      batches.push(adtsBytes);
+      flushSlice();
+    } else if (adtsBytes.byteLength <= 4096) {
+      batches.push(new Uint8Array(adtsBytes));
     } else {
       return;
     }
@@ -426,19 +460,38 @@ export async function startWasmHlsAacRadio(params: {
     };
 
     for (const batch of batches) {
-      if (stopped || paused) return;
+      if (stopped || paused || !decoder) return;
       let decoded;
+      isDecoding = true;
       try {
         decoded = await decoder.decode(batch);
       } catch {
         // Nếu WASM gặp khung hỏng -> tự khởi tạo lại bộ giải mã mới sạch sẽ và tiếp tục mượt
+        isDecoding = false;
+        if (stopped || pendingFree) {
+          const old = decoder;
+          decoder = null;
+          safeFreeDecoder(old);
+          return;
+        }
         await recreateDecoder();
+        if (stopped || !decoder) return;
+        isDecoding = true;
         try {
           decoded = await decoder.decode(batch);
         } catch {
+          isDecoding = false;
           continue;
         }
+      } finally {
+        isDecoding = false;
+        if (pendingFree || stopped) {
+          const old = decoder;
+          decoder = null;
+          safeFreeDecoder(old);
+        }
       }
+      if (stopped || paused) return;
       if (!decoded || decoded.samplesDecoded <= 0 || decoded.channelData.length === 0) continue;
 
       const sr = decoded.sampleRate || currentSr;
