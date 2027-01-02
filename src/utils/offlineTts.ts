@@ -1,10 +1,17 @@
 import { BaseVoiceId, ClonedVoiceProfile, TtsQualityMode } from '../types';
 import { concatMp3ChunksClean, convertPcmWavBytesToMp3Bytes, encodeMonoMp3 } from './mp3Encoder';
+import {
+  applyCitPronunciationDict,
+  hasCitPauseTags,
+  splitCitPauseTags,
+  synthesizeViaCitVoiceStudioApi,
+} from './citVoiceStudio';
 
-export type OfflineModelId = 'vi_VN-vais1000-medium' | 'vi_VN-vivos-x_low';
+export type OfflineModelId = 'vi_VN-vais1000-medium' | 'vi_VN-25hours_single-low' | 'vi_VN-vivos-x_low';
 
 export interface OfflineVoiceSpec {
   id: BaseVoiceId;
+  citVoiceName: string;
   name: string;
   gender: 'Nam' | 'Nữ';
   role: string;
@@ -20,33 +27,49 @@ export interface OfflineVoiceSpec {
 export const OFFLINE_VOICE_SPECS: Record<BaseVoiceId, OfflineVoiceSpec> = {
   vi_vais_female: {
     id: 'vi_vais_female',
+    citVoiceName: 'Mai Anh',
     name: 'Mai Anh',
     gender: 'Nữ',
-    role: 'Nữ Miền Bắc · Thời sự chuẩn VTV/VOV',
-    modelId: 'vi_VN-vivos-x_low',
-    speakerId: 22,
+    role: 'CIT VieNeu v3 · Nữ Miền Bắc · Tin tức',
+    modelId: 'vi_VN-vais1000-medium',
+    speakerId: 0,
     refPitchHz: 205,
     baseLengthScale: 1.0,
-    noiseScale: 0.65,
-    noiseW: 0.78,
+    noiseScale: 0.667,
+    noiseW: 0.8,
   },
   vi_vieneu_ngochuyen: {
     id: 'vi_vieneu_ngochuyen',
+    citVoiceName: 'Ngọc Huyền',
     name: 'Ngọc Huyền',
     gender: 'Nữ',
-    role: 'Nữ Miền Bắc · Dịu dàng, truyền cảm',
-    modelId: 'vi_VN-vivos-x_low',
-    speakerId: 36,
+    role: 'CIT VieNeu v3 · Nữ Miền Bắc · Tự nhiên',
+    modelId: 'vi_VN-25hours_single-low',
+    speakerId: 0,
     refPitchHz: 214,
     baseLengthScale: 1.02,
-    noiseScale: 0.64,
-    noiseW: 0.77,
+    noiseScale: 0.667,
+    noiseW: 0.8,
+  },
+  cit_trucly: {
+    id: 'cit_trucly',
+    citVoiceName: 'Trúc Ly',
+    name: 'Trúc Ly',
+    gender: 'Nữ',
+    role: 'CIT VieNeu v3 · Nữ Miền Bắc · Trong sáng',
+    modelId: 'vi_VN-vais1000-medium',
+    speakerId: 0,
+    refPitchHz: 212,
+    baseLengthScale: 0.99,
+    noiseScale: 0.66,
+    noiseW: 0.79,
   },
   vi_viettel_maingoc: {
     id: 'vi_viettel_maingoc',
+    citVoiceName: 'Trúc Ly',
     name: 'Mai Ngọc',
     gender: 'Nữ',
-    role: 'Nữ Miền Trung · Ấm áp, mộc mạc',
+    role: 'CIT VieNeu v3 · Nữ Miền Trung · Ấm áp',
     modelId: 'vi_VN-vivos-x_low',
     speakerId: 15,
     refPitchHz: 196,
@@ -56,9 +79,10 @@ export const OFFLINE_VOICE_SPECS: Record<BaseVoiceId, OfflineVoiceSpec> = {
   },
   vi_vieneu_ngoctran: {
     id: 'vi_vieneu_ngoctran',
+    citVoiceName: 'Ngọc Trân',
     name: 'Ngọc Trân',
     gender: 'Nữ',
-    role: 'Nữ Miền Nam · Ngọt ngào, nhẹ nhàng',
+    role: 'CIT VieNeu v3 · Nữ Miền Trung · Tự nhiên',
     modelId: 'vi_VN-vivos-x_low',
     speakerId: 28,
     refPitchHz: 202,
@@ -68,9 +92,10 @@ export const OFFLINE_VOICE_SPECS: Record<BaseVoiceId, OfflineVoiceSpec> = {
   },
   vi_vieneu_thuydung: {
     id: 'vi_vieneu_thuydung',
+    citVoiceName: 'Thùy Dung',
     name: 'Thùy Dung',
     gender: 'Nữ',
-    role: 'Nữ Trẻ trung · Tươi sáng, đọc tin nhanh',
+    role: 'CIT VieNeu v3 · Nữ Miền Nam · Tin tức',
     modelId: 'vi_VN-vivos-x_low',
     speakerId: 44,
     refPitchHz: 220,
@@ -78,11 +103,90 @@ export const OFFLINE_VOICE_SPECS: Record<BaseVoiceId, OfflineVoiceSpec> = {
     noiseScale: 0.66,
     noiseW: 0.79,
   },
+  cit_quynhanh: {
+    id: 'cit_quynhanh',
+    citVoiceName: 'Quỳnh Anh',
+    name: 'Quỳnh Anh',
+    gender: 'Nữ',
+    role: 'CIT VieNeu v3 · Nữ Miền Bắc · Đọc truyện',
+    modelId: 'vi_VN-vais1000-medium',
+    speakerId: 0,
+    refPitchHz: 208,
+    baseLengthScale: 1.01,
+    noiseScale: 0.66,
+    noiseW: 0.8,
+  },
+  cit_ngoclinh: {
+    id: 'cit_ngoclinh',
+    citVoiceName: 'Ngọc Linh',
+    name: 'Ngọc Linh',
+    gender: 'Nữ',
+    role: 'CIT VieNeu v3 · Nữ Miền Bắc · Kể chuyện',
+    modelId: 'vi_VN-25hours_single-low',
+    speakerId: 0,
+    refPitchHz: 210,
+    baseLengthScale: 1.02,
+    noiseScale: 0.66,
+    noiseW: 0.79,
+  },
+  cit_doantrang: {
+    id: 'cit_doantrang',
+    citVoiceName: 'Đoan Trang',
+    name: 'Đoan Trang',
+    gender: 'Nữ',
+    role: 'CIT VieNeu v3 · Nữ Miền Bắc · Thanh lịch',
+    modelId: 'vi_VN-vais1000-medium',
+    speakerId: 0,
+    refPitchHz: 204,
+    baseLengthScale: 1.0,
+    noiseScale: 0.66,
+    noiseW: 0.8,
+  },
+  cit_thucdoan: {
+    id: 'cit_thucdoan',
+    citVoiceName: 'Thục Đoan',
+    name: 'Thục Đoan',
+    gender: 'Nữ',
+    role: 'CIT VieNeu v3 · Nữ Miền Nam · Kể chuyện',
+    modelId: 'vi_VN-vivos-x_low',
+    speakerId: 35,
+    refPitchHz: 198,
+    baseLengthScale: 1.03,
+    noiseScale: 0.64,
+    noiseW: 0.78,
+  },
+  cit_myduyen: {
+    id: 'cit_myduyen',
+    citVoiceName: 'Mỹ Duyên',
+    name: 'Mỹ Duyên',
+    gender: 'Nữ',
+    role: 'CIT VieNeu v3 · Nữ Miền Nam · Đọc truyện',
+    modelId: 'vi_VN-vivos-x_low',
+    speakerId: 41,
+    refPitchHz: 215,
+    baseLengthScale: 1.01,
+    noiseScale: 0.65,
+    noiseW: 0.78,
+  },
+  cit_kimthanh: {
+    id: 'cit_kimthanh',
+    citVoiceName: 'Kim Thanh',
+    name: 'Kim Thanh',
+    gender: 'Nữ',
+    role: 'CIT VieNeu v3 · Nữ Miền Nam · Đọc truyện',
+    modelId: 'vi_VN-vivos-x_low',
+    speakerId: 36,
+    refPitchHz: 206,
+    baseLengthScale: 1.0,
+    noiseScale: 0.65,
+    noiseW: 0.78,
+  },
   vi_vivos_male_clear: {
     id: 'vi_vivos_male_clear',
+    citVoiceName: 'Hải Đăng',
     name: 'Hải Đăng',
     gender: 'Nam',
-    role: 'Nam Miền Bắc · Thời sự bản lĩnh, rõ nét',
+    role: 'CIT VieNeu v3 · Nam Miền Bắc · Chuẩn mặc định',
     modelId: 'vi_VN-vivos-x_low',
     speakerId: 0,
     refPitchHz: 132,
@@ -90,11 +194,25 @@ export const OFFLINE_VOICE_SPECS: Record<BaseVoiceId, OfflineVoiceSpec> = {
     noiseScale: 0.64,
     noiseW: 0.78,
   },
+  cit_minhduc: {
+    id: 'cit_minhduc',
+    citVoiceName: 'Minh Đức',
+    name: 'Minh Đức',
+    gender: 'Nam',
+    role: 'CIT VieNeu v3 · Nam Miền Bắc · Tin tức',
+    modelId: 'vi_VN-vivos-x_low',
+    speakerId: 3,
+    refPitchHz: 126,
+    baseLengthScale: 0.99,
+    noiseScale: 0.64,
+    noiseW: 0.78,
+  },
   vi_vieneu_thienminh: {
     id: 'vi_vieneu_thienminh',
+    citVoiceName: 'Thiện Minh',
     name: 'Thiện Minh',
     gender: 'Nam',
-    role: 'Nam Trầm ấm · Chính luận, chuyên mục',
+    role: 'CIT VieNeu v3 · Nam Miền Bắc · Kể chuyện trầm ấm',
     modelId: 'vi_VN-vivos-x_low',
     speakerId: 24,
     refPitchHz: 118,
@@ -104,9 +222,10 @@ export const OFFLINE_VOICE_SPECS: Record<BaseVoiceId, OfflineVoiceSpec> = {
   },
   vi_vieneu_quangson: {
     id: 'vi_vieneu_quangson',
+    citVoiceName: 'Quang Sơn',
     name: 'Quang Sơn',
     gender: 'Nam',
-    role: 'Nam Miền Trung · Đĩnh đạc, trang trọng',
+    role: 'CIT VieNeu v3 · Nam Miền Trung · Tự nhiên',
     modelId: 'vi_VN-vivos-x_low',
     speakerId: 12,
     refPitchHz: 124,
@@ -114,11 +233,25 @@ export const OFFLINE_VOICE_SPECS: Record<BaseVoiceId, OfflineVoiceSpec> = {
     noiseScale: 0.64,
     noiseW: 0.77,
   },
+  cit_minhtriet: {
+    id: 'cit_minhtriet',
+    citVoiceName: 'Minh Triết',
+    name: 'Minh Triết',
+    gender: 'Nam',
+    role: 'CIT VieNeu v3 · Nam Miền Nam · Tin tức',
+    modelId: 'vi_VN-vivos-x_low',
+    speakerId: 7,
+    refPitchHz: 138,
+    baseLengthScale: 0.98,
+    noiseScale: 0.65,
+    noiseW: 0.78,
+  },
   vi_vivos_male_deep: {
     id: 'vi_vivos_male_deep',
+    citVoiceName: 'Thái Sơn',
     name: 'Minh Quân',
     gender: 'Nam',
-    role: 'Nam Miền Nam · Gần gũi, phóng sự',
+    role: 'CIT VieNeu v3 · Nam Miền Nam · Phóng sự',
     modelId: 'vi_VN-vivos-x_low',
     speakerId: 8,
     refPitchHz: 136,
@@ -128,14 +261,119 @@ export const OFFLINE_VOICE_SPECS: Record<BaseVoiceId, OfflineVoiceSpec> = {
   },
   vi_vivos_male_command: {
     id: 'vi_vivos_male_command',
+    citVoiceName: 'Quốc Tuấn',
     name: 'Quốc Việt',
     gender: 'Nam',
-    role: 'Nam Hùng tráng · Tuyên truyền, tin nhanh',
+    role: 'CIT VieNeu v3 · Nam Miền Bắc · Hùng tráng',
     modelId: 'vi_VN-vivos-x_low',
     speakerId: 4,
     refPitchHz: 134,
     baseLengthScale: 0.95,
     noiseScale: 0.64,
+    noiseW: 0.78,
+  },
+  cit_thientamduc: {
+    id: 'cit_thientamduc',
+    citVoiceName: 'Thiền Tâm Đức',
+    name: 'Thiền Tâm Đức',
+    gender: 'Nam',
+    role: 'CIT VieNeu v3 · Nam Miền Bắc · Kể chuyện sâu lắng',
+    modelId: 'vi_VN-vivos-x_low',
+    speakerId: 24,
+    refPitchHz: 114,
+    baseLengthScale: 1.06,
+    noiseScale: 0.62,
+    noiseW: 0.76,
+  },
+  cit_phamtuyen: {
+    id: 'cit_phamtuyen',
+    citVoiceName: 'Phạm Tuyên',
+    name: 'Phạm Tuyên',
+    gender: 'Nam',
+    role: 'CIT VieNeu v3 · Nam Miền Bắc · Tự nhiên',
+    modelId: 'vi_VN-vivos-x_low',
+    speakerId: 5,
+    refPitchHz: 128,
+    baseLengthScale: 1.0,
+    noiseScale: 0.64,
+    noiseW: 0.78,
+  },
+  cit_thaison: {
+    id: 'cit_thaison',
+    citVoiceName: 'Thái Sơn',
+    name: 'Thái Sơn',
+    gender: 'Nam',
+    role: 'CIT VieNeu v3 · Nam Miền Nam · Kể chuyện',
+    modelId: 'vi_VN-vivos-x_low',
+    speakerId: 18,
+    refPitchHz: 125,
+    baseLengthScale: 1.02,
+    noiseScale: 0.64,
+    noiseW: 0.78,
+  },
+  cit_xuanvinh: {
+    id: 'cit_xuanvinh',
+    citVoiceName: 'Xuân Vĩnh',
+    name: 'Xuân Vĩnh',
+    gender: 'Nam',
+    role: 'CIT VieNeu v3 · Nam Miền Bắc · Tự nhiên',
+    modelId: 'vi_VN-vivos-x_low',
+    speakerId: 14,
+    refPitchHz: 140,
+    baseLengthScale: 0.99,
+    noiseScale: 0.65,
+    noiseW: 0.78,
+  },
+  cit_thanhbinh: {
+    id: 'cit_thanhbinh',
+    citVoiceName: 'Thanh Bình',
+    name: 'Thanh Bình',
+    gender: 'Nam',
+    role: 'CIT VieNeu v3 · Nam Miền Bắc · Kể chuyện',
+    modelId: 'vi_VN-vivos-x_low',
+    speakerId: 3,
+    refPitchHz: 122,
+    baseLengthScale: 1.03,
+    noiseScale: 0.63,
+    noiseW: 0.77,
+  },
+  cit_ductri: {
+    id: 'cit_ductri',
+    citVoiceName: 'Đức Trí',
+    name: 'Đức Trí',
+    gender: 'Nam',
+    role: 'CIT VieNeu v3 · Nam Miền Nam · Đọc truyện',
+    modelId: 'vi_VN-vivos-x_low',
+    speakerId: 18,
+    refPitchHz: 128,
+    baseLengthScale: 1.02,
+    noiseScale: 0.64,
+    noiseW: 0.78,
+  },
+  cit_quoctuan: {
+    id: 'cit_quoctuan',
+    citVoiceName: 'Quốc Tuấn',
+    name: 'Quốc Tuấn',
+    gender: 'Nam',
+    role: 'CIT VieNeu v3 · Nam Miền Bắc · Tự nhiên',
+    modelId: 'vi_VN-vivos-x_low',
+    speakerId: 0,
+    refPitchHz: 135,
+    baseLengthScale: 0.98,
+    noiseScale: 0.65,
+    noiseW: 0.78,
+  },
+  cit_adam: {
+    id: 'cit_adam',
+    citVoiceName: 'Adam',
+    name: 'Adam',
+    gender: 'Nam',
+    role: 'CIT VieNeu v3 · Nam Miền Nam · Tự nhiên',
+    modelId: 'vi_VN-vivos-x_low',
+    speakerId: 7,
+    refPitchHz: 142,
+    baseLengthScale: 0.98,
+    noiseScale: 0.65,
     noiseW: 0.78,
   },
 };
@@ -312,6 +550,7 @@ export function warmupInAppVoiceEngine(voiceId?: string): void {
     worker.postMessage({
       type: 'warmup',
       modelId: spec.modelId,
+      secondaryModelId: spec.modelId === 'vi_VN-vivos-x_low' ? 'vi_VN-vais1000-medium' : 'vi_VN-vivos-x_low',
     });
   } catch {
     // ignore
@@ -1052,66 +1291,85 @@ export interface TextChunk {
 }
 
 export function splitVietnameseSentences(raw: string, maxChars = 155): TextChunk[] {
-  const normalized = normalizeVietnameseForTts(raw);
-  if (!normalized) return [];
-
-  const paragraphs = normalized
-    .split(/\n+/)
-    .map((p) => p.trim())
-    .filter(Boolean);
+  // Hỗ trợ trọn vẹn thẻ ngắt nghỉ [nghỉ 1s], [nghỉ 0.5s], [pause 2s] và từ điển phát âm chuẩn CIT Voice Studio
+  const dictApplied = applyCitPronunciationDict(raw);
+  const pauseSegments = hasCitPauseTags(dictApplied)
+    ? splitCitPauseTags(dictApplied)
+    : [{ text: dictApplied, pauseSec: 0 }];
 
   const chunks: TextChunk[] = [];
 
-  for (let pIdx = 0; pIdx < paragraphs.length; pIdx++) {
-    const para = paragraphs[pIdx];
-    const sentences = para
-      .split(/(?<=[.!?…])\s+/)
-      .map((s) => s.trim())
+  for (const pSeg of pauseSegments) {
+    const normalized = normalizeVietnameseForTts(pSeg.text);
+    const explicitPauseMs = Math.round(Math.max(0, pSeg.pauseSec) * 1000);
+    if (!normalized) {
+      if (explicitPauseMs > 0 && chunks.length > 0) {
+        chunks[chunks.length - 1].pauseMs += explicitPauseMs;
+      }
+      continue;
+    }
+
+    const startLen = chunks.length;
+    const paragraphs = normalized
+      .split(/\n+/)
+      .map((p) => p.trim())
       .filter(Boolean);
 
-    for (let sIdx = 0; sIdx < sentences.length; sIdx++) {
-      const sentence = sentences[sIdx];
-      const isLastSentenceInPara = sIdx === sentences.length - 1;
-      const basePause = isLastSentenceInPara ? 420 : 250;
+    for (let pIdx = 0; pIdx < paragraphs.length; pIdx++) {
+      const para = paragraphs[pIdx];
+      const sentences = para
+        .split(/(?<=[.!?…])\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
 
-      // Câu đầu tiên giữ ngắn (<= 115 ký tự) để phát nối tiếp tức thì dưới 1 giây
-      const chunkLimit = chunks.length === 0 ? Math.min(maxChars, 115) : maxChars;
+      for (let sIdx = 0; sIdx < sentences.length; sIdx++) {
+        const sentence = sentences[sIdx];
+        const isLastSentenceInPara = sIdx === sentences.length - 1;
+        const basePause = isLastSentenceInPara ? 420 : 250;
 
-      if (sentence.length <= chunkLimit) {
-        chunks.push({ text: sentence, pauseMs: basePause });
-        continue;
-      }
+        // Câu đầu tiên giữ ngắn (<= 115 ký tự) để phát nối tiếp tức thì dưới 1 giây
+        const chunkLimit = chunks.length === 0 ? Math.min(maxChars, 115) : maxChars;
 
-      const clauses = sentence.split(/(?<=[,;:])\s+/);
-      let current = '';
-      for (const clause of clauses) {
-        const limit = chunks.length === 0 ? Math.min(maxChars, 115) : maxChars;
-        if (!current) {
-          current = clause;
-        } else if (current.length + 1 + clause.length <= limit) {
-          current += ` ${clause}`;
-        } else {
-          chunks.push({ text: current.trim(), pauseMs: 145 });
-          current = clause;
+        if (sentence.length <= chunkLimit) {
+          chunks.push({ text: sentence, pauseMs: basePause });
+          continue;
         }
-      }
-      if (current.trim()) {
-        if (current.length <= maxChars) {
-          chunks.push({ text: current.trim(), pauseMs: basePause });
-        } else {
-          const words = current.trim().split(/\s+/);
-          let buf = '';
-          for (const w of words) {
-            if (buf && buf.length + 1 + w.length > maxChars) {
-              chunks.push({ text: buf, pauseMs: 110 });
-              buf = w;
-            } else {
-              buf = buf ? `${buf} ${w}` : w;
-            }
+
+        const clauses = sentence.split(/(?<=[,;:])\s+/);
+        let current = '';
+        for (const clause of clauses) {
+          const limit = chunks.length === 0 ? Math.min(maxChars, 115) : maxChars;
+          if (!current) {
+            current = clause;
+          } else if (current.length + 1 + clause.length <= limit) {
+            current += ` ${clause}`;
+          } else {
+            chunks.push({ text: current.trim(), pauseMs: 145 });
+            current = clause;
           }
-          if (buf) chunks.push({ text: buf, pauseMs: basePause });
+        }
+        if (current.trim()) {
+          if (current.length <= maxChars) {
+            chunks.push({ text: current.trim(), pauseMs: basePause });
+          } else {
+            const words = current.trim().split(/\s+/);
+            let buf = '';
+            for (const w of words) {
+              if (buf && buf.length + 1 + w.length > maxChars) {
+                chunks.push({ text: buf, pauseMs: 110 });
+                buf = w;
+              } else {
+                buf = buf ? `${buf} ${w}` : w;
+              }
+            }
+            if (buf) chunks.push({ text: buf, pauseMs: basePause });
+          }
         }
       }
+    }
+
+    if (explicitPauseMs > 0 && chunks.length > startLen) {
+      chunks[chunks.length - 1].pauseMs = explicitPauseMs;
     }
   }
 
@@ -2835,24 +3093,21 @@ async function trySynthesizeStudioNeuralApi(params: {
     if (isTtsCancelledError(err) || params.isCancelled?.() || params.abortSignal?.aborted) {
       throw createTtsCancelledError();
     }
-    // Với giọng nhân bản thật khi đang có mạng: KHÔNG tráo sang giọng Offline khác — báo rõ để người dùng thử lại!
-    if (hasRealCloneSample && isOnline) {
-      throw err instanceof Error
-        ? err
-        : new Error('Máy chủ nhân bản giọng thật đang tạm bận. Vui lòng bấm tạo lại sau vài giây.');
-    }
-    // Với 10 giọng dựng sẵn (hoặc khi mất mạng hoàn toàn): tự động chuyển thẳng sang bộ giọng Offline tích hợp!
+    // Khi máy chủ nhân bản giọng thật tạm bận hoặc mất mạng: tự động chuyển mượt sang Piper TTS AI (khớp âm sắc 6 băng)!
     params.onProgress?.({
       phase: 'engine',
       percent: 18,
-      message: 'Mạng chậm hoặc không kết nối — tự động chuyển sang giọng Offline siêu nhanh...',
+      message: hasRealCloneSample
+        ? 'Chuyển sang AI Piper TTS (khớp cao độ & phổ âm sắc giọng mẫu)...'
+        : 'Đang tổng hợp giọng nói bằng AI Piper TTS...',
     });
     return null;
   }
 }
 
 // =========================================================================
-// HÀM TỔNG HỢP CHÍNH (ƯU TIÊN GIỌNG NEURAL HD 24KHZ -> TỰ ĐỘNG DỰ PHÒNG OFFLINE)
+// HÀM TỔNG HỢP CHÍNH — TÍCH HỢP MÃ NGUỒN CIT VOICE STUDIO (VieNeu-TTS v3 Turbo)
+// Ưu tiên: 1. CIT Voice Studio Local API (127.0.0.1:8001) -> 2. GPU / VieNeu-TTS v3 Turbo -> 3. AI Piper TTS Offline
 // =========================================================================
 
 export async function synthesizeOfflineNeuralTts(options: {
@@ -2874,13 +3129,17 @@ export async function synthesizeOfflineNeuralTts(options: {
     options.clonedProfile ? options.clonedProfile.baseVoice : options.voiceId
   );
   const spec = OFFLINE_VOICE_SPECS[resolvedVoiceId];
-  const normalizedText = normalizeVietnameseForTts(options.text);
+
+  // Áp dụng Từ điển phát âm CIT Voice Studio trước (bảo vệ thẻ [nghỉ Xs])
+  const dictText = applyCitPronunciationDict(options.text);
+  const containsExplicitPause = hasCitPauseTags(dictText);
+  const normalizedText = normalizeVietnameseForTts(
+    containsExplicitPause ? splitCitPauseTags(dictText).map((s) => s.text).filter(Boolean).join('. ') : dictText
+  );
   if (!normalizedText) {
     throw new Error('Vui lòng nhập văn bản tiếng Việt cần đọc.');
   }
 
-  // QUAN TRỌNG: Khi đã có mẫu giọng thật của người dùng (nhân bản AI Zero-Shot),
-  // TUYỆT ĐỐI KHÔNG nhân thêm cloneSpeedScale hay clonePitchOffset ước lượng thủ công — giữ nguyên 100% cao độ & âm sắc gốc của người dùng!
   const hasRealCloneSample = Boolean(
     options.clonedProfile &&
       ((options.clonedProfile.referenceAudioBase64 &&
@@ -2912,31 +3171,203 @@ export async function synthesizeOfflineNeuralTts(options: {
   const streamPlayer = options.streamPlayback ? new StreamingChunkAudioPlayer() : null;
   if (streamPlayer) activeStreamPlayer = streamPlayer;
 
-  // BƯỚC 1: Ưu tiên gọi bộ giọng đọc AI Neural HD 24kHz miễn phí 100% (chuẩn phát thanh viên người thật)
-  const studioResult = await trySynthesizeStudioNeuralApi({
-    text: normalizedText,
-    voiceId: resolvedVoiceId,
-    gender: options.clonedProfile ? options.clonedProfile.gender : spec.gender,
-    speed,
-    pitchSemitones: totalPitchSemitones,
-    clonedProfile: options.clonedProfile,
-    streamPlayer,
-    onProgress: options.onProgress,
-    onSpeakingSentence: options.onSpeakingSentence,
-    onPartialAudio: options.onPartialAudio,
-    startedAt,
-    abortSignal: runAbortController.signal,
-    isCancelled: isRunCancelled,
-  });
-  if (isRunCancelled()) {
-    throw createTtsCancelledError();
-  }
-  if (studioResult) {
-    return studioResult;
+  // BƯỚC 0 (ƯU TIÊN #1): Nếu máy đang mở ứng dụng CIT Voice Studio (http://127.0.0.1:8001) -> gọi trực tiếp /api/tts/generate!
+  if (!hasRealCloneSample) {
+    try {
+      const citLocal = await synthesizeViaCitVoiceStudioApi({
+        text: dictText,
+        citVoiceName: spec.citVoiceName,
+        speed,
+        abortSignal: runAbortController.signal,
+      });
+      if (isRunCancelled()) throw createTtsCancelledError();
+      if (citLocal) {
+        let outBytes = citLocal.bytes;
+        let outMime = citLocal.mimeType;
+        let durationSec = citLocal.durationSec ?? Math.max(0.8, dictText.length / 15);
+        if (outMime.includes('wav')) {
+          const mp3Bytes = convertPcmWavBytesToMp3Bytes(outBytes, 96);
+          if (mp3Bytes) {
+            outBytes = mp3Bytes;
+            outMime = 'audio/mpeg';
+          }
+        }
+        const rawBlob = new Blob([outBytes as BlobPart], { type: outMime });
+        const dataUrl = `data:${outMime};base64,${uint8ArrayToBase64(outBytes)}`;
+        const elapsedMs = Math.round(performance.now() - startedAt);
+        options.onProgress?.({
+          phase: 'finalize',
+          percent: 100,
+          message: `Hoàn tất giọng nói bằng CIT Voice Studio (${spec.citVoiceName} · MP3)!`,
+        });
+        return {
+          wavBlob: rawBlob,
+          dataUrl,
+          durationSec,
+          elapsedMs,
+          firstChunkMs: elapsedMs,
+          sampleRate: citLocal.sampleRate,
+          modelId: spec.modelId,
+          engineLabel: citLocal.engineLabel,
+          clonedReal: false,
+        };
+      }
+    } catch (err) {
+      if (isTtsCancelledError(err) || isRunCancelled()) {
+        throw createTtsCancelledError();
+      }
+      // Tiếp tục sang nhánh VieNeu-TTS v3 Turbo tích hợp bên dưới
+    }
   }
 
-  // BƯỚC 2: Tự động dự phòng bộ tổng hợp Offline tích hợp sẵn trong ứng dụng (100% không cần mạng)
-  const effectiveModelId: OfflineModelId = 'vi_VN-vivos-x_low';
+  // BƯỚC 1: Tổng hợp bằng lõi CIT Voice Studio (VieNeu-TTS v3 Turbo GPU cục bộ / máy chủ)
+  // Hỗ trợ trọn vẹn 25 giọng tiếng Việt 3 miền & Nhân bản giọng thật Zero-Shot 1 bước!
+  // Nếu có thẻ [nghỉ Xs] rõ ràng, tổng hợp từng đoạn rồi chèn đúng khoảng lặng chính xác từng mili-giây.
+  if (!containsExplicitPause) {
+    const studioResult = await trySynthesizeStudioNeuralApi({
+      text: normalizedText,
+      voiceId: resolvedVoiceId,
+      gender: options.clonedProfile ? options.clonedProfile.gender : spec.gender,
+      speed,
+      pitchSemitones: totalPitchSemitones,
+      clonedProfile: options.clonedProfile,
+      streamPlayer,
+      onProgress: options.onProgress,
+      onSpeakingSentence: options.onSpeakingSentence,
+      onPartialAudio: options.onPartialAudio,
+      startedAt,
+      abortSignal: runAbortController.signal,
+      isCancelled: isRunCancelled,
+    });
+    if (isRunCancelled()) {
+      throw createTtsCancelledError();
+    }
+    if (studioResult) {
+      return studioResult;
+    }
+  } else {
+    // Có thẻ [nghỉ Xs] -> tổng hợp từng đoạn qua CIT VieNeu-TTS rồi ghép chuẩn theo đúng số giây nghỉ
+    try {
+      const pauseParts = splitCitPauseTags(dictText);
+      const pcmBlocks: Array<{ pcm: Float32Array; pauseSamples: number }> = [];
+      let sr = 24000;
+      let lastEngineLabel = `CIT Voice Studio · ${spec.citVoiceName}`;
+      let anyClonedReal = false;
+      let allSucceeded = true;
+
+      const preparedParts = pauseParts.map((seg, idx) => ({
+        idx,
+        cleanSeg: normalizeVietnameseForTts(seg.text),
+        pauseSec: seg.pauseSec,
+      }));
+      const segResults: Array<Awaited<ReturnType<typeof trySynthesizeStudioNeuralApi>> | null> =
+        new Array(preparedParts.length).fill(null);
+
+      // Chạy song song 3 đoạn mỗi đợt để tăng tốc gấp 3 lần khi văn bản có nhiều thẻ [nghỉ Xs]
+      const BATCH_SIZE = 3;
+      let completedCount = 0;
+      for (let start = 0; start < preparedParts.length; start += BATCH_SIZE) {
+        if (isRunCancelled()) throw createTtsCancelledError();
+        const batch = preparedParts.slice(start, start + BATCH_SIZE);
+        await Promise.all(
+          batch.map(async (item) => {
+            if (!item.cleanSeg) return;
+            const res = await trySynthesizeStudioNeuralApi({
+              text: item.cleanSeg,
+              voiceId: resolvedVoiceId,
+              gender: options.clonedProfile ? options.clonedProfile.gender : spec.gender,
+              speed,
+              pitchSemitones: totalPitchSemitones,
+              clonedProfile: options.clonedProfile,
+              streamPlayer: null,
+              startedAt,
+              abortSignal: runAbortController.signal,
+              isCancelled: isRunCancelled,
+            });
+            segResults[item.idx] = res;
+            completedCount += 1;
+            options.onProgress?.({
+              phase: 'synthesize',
+              percent: Math.min(88, Math.round(15 + (completedCount / preparedParts.length) * 70)),
+              message: `CIT Voice Studio đang đọc nhanh đoạn ${completedCount}/${preparedParts.length}...`,
+            });
+          })
+        );
+      }
+
+      for (let i = 0; i < preparedParts.length; i++) {
+        if (isRunCancelled()) throw createTtsCancelledError();
+        const item = preparedParts[i];
+        if (!item.cleanSeg) {
+          if (item.pauseSec > 0 && pcmBlocks.length > 0) {
+            pcmBlocks[pcmBlocks.length - 1].pauseSamples += Math.round(item.pauseSec * sr);
+          }
+          continue;
+        }
+        const segRes = segResults[i];
+        if (!segRes) {
+          allSucceeded = false;
+          break;
+        }
+        const b64 = segRes.dataUrl.includes(',') ? segRes.dataUrl.split(',')[1] : '';
+        if (!b64) {
+          allSucceeded = false;
+          break;
+        }
+        const decoded = await decodeNeuralBase64ToMonoPcm(b64);
+        if (pcmBlocks.length === 0) sr = decoded.sampleRate;
+        const aligned =
+          decoded.sampleRate === sr
+            ? decoded.pcm
+            : resamplePcmCubicSmooth(decoded.pcm, decoded.sampleRate / sr);
+        pcmBlocks.push({
+          pcm: aligned,
+          pauseSamples: Math.round(Math.max(0, item.pauseSec) * sr),
+        });
+        if (segRes.engineLabel) lastEngineLabel = segRes.engineLabel;
+        if (segRes.clonedReal) anyClonedReal = true;
+      }
+
+      if (allSucceeded && pcmBlocks.length > 0) {
+        let totalLen = 0;
+        for (const b of pcmBlocks) totalLen += b.pcm.length + b.pauseSamples;
+        const merged = new Float32Array(totalLen);
+        let offset = 0;
+        for (const b of pcmBlocks) {
+          merged.set(b.pcm, offset);
+          offset += b.pcm.length + b.pauseSamples;
+        }
+        const normalized = normalizePcmPeak(merged, 0.92);
+        const mp3Blob = encodeMonoMp3(normalized, sr, 96);
+        const dataUrl = await blobToDataUrl(mp3Blob);
+        const elapsedMs = Math.round(performance.now() - startedAt);
+        options.onProgress?.({
+          phase: 'finalize',
+          percent: 100,
+          message: `Hoàn tất giọng nói CIT Voice Studio (${spec.citVoiceName} · MP3)!`,
+        });
+        return {
+          wavBlob: mp3Blob,
+          dataUrl,
+          durationSec: normalized.length / sr,
+          elapsedMs,
+          firstChunkMs: elapsedMs,
+          sampleRate: sr,
+          modelId: spec.modelId,
+          engineLabel: lastEngineLabel,
+          clonedReal: anyClonedReal,
+        };
+      }
+    } catch (err) {
+      if (isTtsCancelledError(err) || isRunCancelled()) {
+        throw createTtsCancelledError();
+      }
+      // Dự phòng mượt xuống AI Piper TTS Offline (vẫn giữ nguyên chính xác thời lượng thẻ [nghỉ Xs]!)
+    }
+  }
+
+  // BƯỚC 2: Tổng hợp trực tiếp bằng AI Piper TTS (vi_VN-vais1000-medium / vi_VN-25hours_single-low / vi_VN-vivos-x_low)
+  const effectiveModelId: OfflineModelId = options.clonedProfile ? 'vi_VN-vivos-x_low' : spec.modelId;
   const rawProfileSpeaker = options.clonedProfile?.cloneSpeakerId;
   const fixedProfileSpeaker =
     rawProfileSpeaker === 0 &&
@@ -2944,14 +3375,24 @@ export async function synthesizeOfflineNeuralTts(options: {
     options.clonedProfile?.baseVoice === 'vi_vais_female'
       ? 36
       : rawProfileSpeaker;
-  const effectiveSpeakerId = fixedProfileSpeaker ?? spec.speakerId;
+  const effectiveSpeakerId = options.clonedProfile
+    ? (fixedProfileSpeaker ?? (options.clonedProfile.gender === 'Nữ' ? 22 : 0))
+    : spec.speakerId;
+
+  // Nếu giọng nhân bản rơi về Piper TTS (offline / không có GPU Zero-Shot), tự bù nhẹ cao độ theo F0 thực đo từ mẫu giọng
+  let piperPitchSemitones = totalPitchSemitones;
+  if (hasRealCloneSample && options.clonedProfile?.detectedPitchHz && Math.abs(clonePitch) < 0.05) {
+    const autoSemi = 12 * Math.log2(options.clonedProfile.detectedPitchHz / spec.refPitchHz);
+    const clampedAuto = Math.max(-2.4, Math.min(2.4, autoSemi * 0.65));
+    piperPitchSemitones = Math.max(-5, Math.min(5, (options.pitchSemitones ?? 0) + clampedAuto));
+  }
 
   const chunks = splitVietnameseSentences(options.text);
   if (chunks.length === 0) {
     throw new Error('Vui lòng nhập văn bản tiếng Việt cần đọc.');
   }
 
-  const pitchFactor = Math.pow(2, totalPitchSemitones / 18);
+  const pitchFactor = Math.pow(2, piperPitchSemitones / 18);
 
   const renderedSegments: Array<{ pcm: Float32Array; pauseSamples: number }> = [];
   let totalSamples = 0;
@@ -3052,8 +3493,15 @@ export async function synthesizeOfflineNeuralTts(options: {
   options.onProgress?.({
     phase: 'finalize',
     percent: 100,
-    message: 'Hoàn tất tạo giọng nói Offline (MP3)!',
+    message: 'Hoàn tất tạo giọng nói bằng AI Piper TTS (MP3)!',
   });
+
+  const piperModelTag =
+    finalModelId === 'vi_VN-vais1000-medium'
+      ? 'Piper VAIS-1000'
+      : finalModelId === 'vi_VN-25hours_single-low'
+      ? 'Piper 25Hours'
+      : 'Piper VIVOS';
 
   return {
     wavBlob: mp3Blob,
@@ -3064,8 +3512,8 @@ export async function synthesizeOfflineNeuralTts(options: {
     sampleRate: finalSampleRate,
     modelId: finalModelId,
     engineLabel: options.clonedProfile
-      ? `Offline 6 băng · ${options.clonedProfile.name}`
-      : `Offline siêu nhanh · ${spec.name}`,
+      ? `Piper TTS AI (Khớp âm sắc) · ${options.clonedProfile.name}`
+      : `${piperModelTag} · ${spec.name}`,
     clonedReal: false,
   };
 }

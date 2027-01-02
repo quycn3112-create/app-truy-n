@@ -577,14 +577,25 @@ async function startServer() {
       }
 
       const safeText = cleanText.slice(0, 8000);
-      const safeVoiceId = String(voiceId || "vi_vieneu_maianh");
-      const inferredMale =
-        safeVoiceId.includes("male") ||
-        safeVoiceId === "vi_vieneu_haidang" ||
-        safeVoiceId === "vi_vieneu_thienminh" ||
-        safeVoiceId === "vi_vieneu_quangson" ||
-        safeVoiceId === "vi_viettel_tienquan" ||
-        safeVoiceId === "vi_viettel_baoquoc";
+      const safeVoiceId = String(voiceId || "vi_vais_female");
+      const citMaleIds = new Set([
+        "vi_vieneu_haidang",
+        "vi_vieneu_thienminh",
+        "vi_vieneu_quangson",
+        "vi_viettel_tienquan",
+        "vi_viettel_baoquoc",
+        "cit_minhduc",
+        "cit_minhtriet",
+        "cit_thientamduc",
+        "cit_phamtuyen",
+        "cit_thaison",
+        "cit_xuanvinh",
+        "cit_thanhbinh",
+        "cit_ductri",
+        "cit_quoctuan",
+        "cit_adam",
+      ]);
+      const inferredMale = safeVoiceId.includes("male") || citMaleIds.has(safeVoiceId);
       const profile = STUDIO_VOICE_PROFILES[safeVoiceId];
       const effectiveGender: "Nam" | "Nữ" =
         gender === "Nam" || gender === "Nữ" ? gender : profile ? profile.gender : inferredMale ? "Nam" : "Nữ";
@@ -1036,14 +1047,30 @@ async function startServer() {
         }
       }
 
-      const hfBase = "https://huggingface.co/diffusionstudio/piper-voices/resolve/main";
-      const upstreamUrl = ext === "onnx" ? `${hfBase}/${relOnnxPath}` : `${hfBase}/${relOnnxPath}.json`;
-      const upstream = await fetch(upstreamUrl, {
-        headers: { "User-Agent": "TroLyTruyenThanh-OfflineTTS/1.0" },
-      });
-      if (!upstream.ok) {
+      const hfBases = [
+        "https://huggingface.co/diffusionstudio/piper-voices/resolve/main",
+        "https://huggingface.co/rhasspy/piper-voices/resolve/main",
+      ];
+      let upstream: Response | null = null;
+      let lastStatus = 502;
+      for (const hfBase of hfBases) {
+        const upstreamUrl = ext === "onnx" ? `${hfBase}/${relOnnxPath}` : `${hfBase}/${relOnnxPath}.json`;
+        try {
+          const resp = await fetch(upstreamUrl, {
+            headers: { "User-Agent": "TroLyTruyenThanh-PiperTTS/1.0" },
+          });
+          if (resp.ok) {
+            upstream = resp;
+            break;
+          }
+          lastStatus = resp.status;
+        } catch {
+          // Thử mirror kế tiếp
+        }
+      }
+      if (!upstream) {
         res.status(502).json({
-          error: `Không thể tải mô hình giọng đọc (${upstream.status}). Nếu đang mất mạng, hãy dùng giọng đã lưu sẵn trên máy hoặc chế độ Giọng thiết bị Offline.`,
+          error: `Không thể tải mô hình AI Piper TTS (${lastStatus}). Nếu đang mất mạng, hệ thống sẽ tự dùng giọng Piper VIVOS đã đóng gói sẵn.`,
         });
         return;
       }

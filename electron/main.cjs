@@ -564,6 +564,78 @@ function createEmbeddedStaticServer() {
           return;
         }
 
+        // Phục vụ & lưu đệm vĩnh viễn mô hình AI Piper TTS (.onnx / .onnx.json) trên ổ cứng trong bản .exe
+        const piperModelMatch = pathname.match(/^\/api\/offline-tts\/model\/([a-zA-Z0-9_-]+)\/(onnx|json)$/);
+        if (piperModelMatch && req.method === 'GET') {
+          const modelId = piperModelMatch[1];
+          const ext = piperModelMatch[2];
+          const PIPER_PATHS = {
+            'vi_VN-vivos-x_low': 'vi/vi_VN/vivos/x_low/vi_VN-vivos-x_low.onnx',
+            'vi_VN-vais1000-medium': 'vi/vi_VN/vais1000/medium/vi_VN-vais1000-medium.onnx',
+            'vi_VN-25hours_single-low': 'vi/vi_VN/25hours_single/low/vi_VN-25hours_single-low.onnx',
+          };
+          const relOnnxPath = PIPER_PATHS[modelId];
+          if (!relOnnxPath) {
+            res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: 'Không tìm thấy mô hình Piper TTS yêu cầu.' }));
+            return;
+          }
+          const fileName = ext === 'onnx' ? `${modelId}.onnx` : `${modelId}.onnx.json`;
+          const cacheDir = path.join(app.getPath('userData'), 'tts-cache');
+          const localPath = path.join(cacheDir, fileName);
+          const contentType = ext === 'json' ? 'application/json; charset=utf-8' : 'application/octet-stream';
+
+          if (fs.existsSync(localPath) && fs.statSync(localPath).size > 0) {
+            const stat = fs.statSync(localPath);
+            res.writeHead(200, {
+              'Content-Type': contentType,
+              'Content-Length': String(stat.size),
+              'Cache-Control': 'public, max-age=31536000, immutable',
+            });
+            fs.createReadStream(localPath).pipe(res);
+            return;
+          }
+
+          const hfBases = [
+            'https://huggingface.co/diffusionstudio/piper-voices/resolve/main',
+            'https://huggingface.co/rhasspy/piper-voices/resolve/main',
+          ];
+          let upstream = null;
+          for (const hfBase of hfBases) {
+            const targetUrl = ext === 'onnx' ? `${hfBase}/${relOnnxPath}` : `${hfBase}/${relOnnxPath}.json`;
+            try {
+              const resp = await fetch(targetUrl, { headers: { 'User-Agent': 'BienTapTruyenThanh-Piper/1.0' } });
+              if (resp.ok) {
+                upstream = resp;
+                break;
+              }
+            } catch {
+              // Thử mirror tiếp theo
+            }
+          }
+          if (!upstream) {
+            res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: 'Không tải được mô hình Piper TTS từ mạng.' }));
+            return;
+          }
+          const buf = Buffer.from(await upstream.arrayBuffer());
+          try {
+            fs.mkdirSync(cacheDir, { recursive: true });
+            const tmpPath = `${localPath}.${Date.now()}.tmp`;
+            fs.writeFileSync(tmpPath, buf);
+            fs.renameSync(tmpPath, localPath);
+          } catch {
+            // Bỏ qua lỗi ghi cache
+          }
+          res.writeHead(200, {
+            'Content-Type': contentType,
+            'Content-Length': String(buf.length),
+            'Cache-Control': 'public, max-age=31536000, immutable',
+          });
+          res.end(buf);
+          return;
+        }
+
         // Phục vụ toàn bộ tệp tĩnh tích hợp trong dist/ (bao gồm bộ giọng nói Offline .wasm, .data & .onnx)
         const safeRel = path.normalize(pathname).replace(/^([/\\])+/, '');
         let filePath = path.join(DIST_DIR, safeRel || 'index.html');

@@ -2,7 +2,7 @@
 import * as ort from 'onnxruntime-web';
 import { createPiperPhonemize } from '../utils/piperPhonemize.js';
 
-type OfflineModelId = 'vi_VN-vais1000-medium' | 'vi_VN-vivos-x_low';
+type OfflineModelId = 'vi_VN-vais1000-medium' | 'vi_VN-25hours_single-low' | 'vi_VN-vivos-x_low';
 
 interface PiperVoiceConfig {
   audio: { sample_rate: number };
@@ -118,6 +118,7 @@ const PIPER_DATA_MIRRORS = [
 const MODEL_HF_PATHS: Record<OfflineModelId, string> = {
   'vi_VN-vivos-x_low': 'vi/vi_VN/vivos/x_low/vi_VN-vivos-x_low.onnx',
   'vi_VN-vais1000-medium': 'vi/vi_VN/vais1000/medium/vi_VN-vais1000-medium.onnx',
+  'vi_VN-25hours_single-low': 'vi/vi_VN/25hours_single/low/vi_VN-25hours_single-low.onnx',
 };
 
 const sessionCache = new Map<OfflineModelId, LoadedModelBundle>();
@@ -364,21 +365,26 @@ async function loadModelBundleDirect(
         requestId,
         phase: 'engine',
         percent: 16,
-        message: 'Đang nạp mô hình giọng nói tiếng Việt nội bộ...',
+        message: `Đang nạp mô hình AI Piper TTS (${modelId})...`,
       });
     }
 
     const jsonUrl = `/tts-engine/voices/${modelId}.onnx.json`;
     const onnxUrl = `/tts-engine/voices/${modelId}.onnx`;
     const hfRel = MODEL_HF_PATHS[modelId];
-    const hfBase = 'https://huggingface.co/diffusionstudio/piper-voices/resolve/main';
+    const hfDiffusion = 'https://huggingface.co/diffusionstudio/piper-voices/resolve/main';
+    const hfRhasspy = 'https://huggingface.co/rhasspy/piper-voices/resolve/main';
 
     const jsonBuf = await loadBundledAsset(
       LOCAL_MODEL_CACHE_NAME,
       jsonUrl,
       'application/json',
       undefined,
-      [`/api/offline-tts/model/${modelId}/json`, `${hfBase}/${hfRel}.json`]
+      [
+        `/api/offline-tts/model/${modelId}/json`,
+        `${hfDiffusion}/${hfRel}.json`,
+        `${hfRhasspy}/${hfRel}.json`,
+      ]
     );
     const config = JSON.parse(new TextDecoder('utf-8').decode(jsonBuf)) as PiperVoiceConfig;
 
@@ -394,10 +400,14 @@ async function loadModelBundleDirect(
           requestId,
           phase: 'engine',
           percent: Math.round(16 + ratio * 34),
-          message: 'Đang chuẩn bị bộ tổng hợp giọng nói nội bộ...',
+          message: `Đang tải mô hình Piper TTS (${Math.round(ratio * 100)}%)...`,
         });
       },
-      [`/api/offline-tts/model/${modelId}/onnx`, `${hfBase}/${hfRel}`]
+      [
+        `/api/offline-tts/model/${modelId}/onnx`,
+        `${hfDiffusion}/${hfRel}`,
+        `${hfRhasspy}/${hfRel}`,
+      ]
     );
 
     if (requestId !== undefined) {
@@ -406,7 +416,7 @@ async function loadModelBundleDirect(
         requestId,
         phase: 'engine',
         percent: 54,
-        message: 'Đang tối ưu hóa bộ xử lý âm thanh...',
+        message: 'Đang khởi chạy mạng nơ-ron Piper TTS (WebGPU / WASM)...',
       });
     }
 
@@ -719,10 +729,14 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
         0,
         (config.num_speakers || Object.keys(config.speaker_id_map || {}).length || 1) - 1
       );
-      // Nếu yêu cầu mô hình nữ đơn giọng (vais1000-medium) nhưng rơi về mô hình VIVOS đa giọng, chọn speaker nữ chuẩn (12)
+      // Nếu yêu cầu mô hình nữ đơn giọng (vais1000-medium / 25hours_single) nhưng rơi về VIVOS đa giọng, chọn speaker nữ chuẩn
       const requestedSpeaker =
-        modelId !== actualModelId && modelId === 'vi_VN-vais1000-medium' && msg.speakerId === 0
-          ? 12
+        modelId !== actualModelId && msg.speakerId === 0
+          ? modelId === 'vi_VN-25hours_single-low'
+            ? 36
+            : modelId === 'vi_VN-vais1000-medium'
+            ? 22
+            : msg.speakerId
           : msg.speakerId;
       const safeSpeakerId = Math.max(0, Math.min(requestedSpeaker, maxSpeakerIdx));
 
@@ -742,7 +756,7 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
           requestId,
           phase: 'synthesize',
           percent: pct,
-          message: `Đang tạo giọng nói mượt mà (câu ${i + 1}/${phonemeBatches.length})...`,
+          message: `Piper TTS AI đang tạo giọng đọc (câu ${i + 1}/${phonemeBatches.length})...`,
         });
 
         const pcmCacheKey = `${actualModelId}|${safeSpeakerId}|${effectiveLengthScale.toFixed(3)}|${chunks[i].text}`;

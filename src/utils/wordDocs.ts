@@ -26,13 +26,42 @@ export async function extractTextFromDocumentFile(file: File): Promise<string> {
       const xmlText = await docXmlFile.async('string');
       const parser = new DOMParser();
       const xmlDoc = parser.parseFromString(xmlText, 'application/xml');
-      const paragraphs = Array.from(xmlDoc.getElementsByTagName('w:p'));
+      const paragraphs = Array.from(xmlDoc.getElementsByTagNameNS('*', 'p'));
+      const fallbackParagraphs =
+        paragraphs.length > 0 ? paragraphs : Array.from(xmlDoc.getElementsByTagName('w:p'));
+
       const lines: string[] = [];
-      for (const p of paragraphs) {
-        const textNodes = Array.from(p.getElementsByTagName('w:t'));
-        const line = textNodes.map((n) => n.textContent || '').join('');
-        if (line.trim()) {
-          lines.push(line.trim());
+      for (const p of fallbackParagraphs) {
+        const parts: string[] = [];
+        const walk = (node: Node) => {
+          if (node.nodeType === Node.ELEMENT_NODE) {
+            const el = node as Element;
+            const local = el.localName || el.nodeName.replace(/^.*:/, '');
+            if (local === 't') {
+              parts.push(el.textContent || '');
+              return;
+            }
+            if (local === 'tab') {
+              parts.push(' ');
+              return;
+            }
+            if (local === 'br' || local === 'cr') {
+              parts.push('\n');
+              return;
+            }
+          }
+          for (let i = 0; i < node.childNodes.length; i++) {
+            walk(node.childNodes[i]);
+          }
+        };
+        walk(p);
+        const line = parts
+          .join('')
+          .replace(/[ \t]+\n/g, '\n')
+          .replace(/\n[ \t]+/g, '\n')
+          .trim();
+        if (line) {
+          lines.push(line);
         }
       }
       if (lines.length > 0) {

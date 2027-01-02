@@ -38,6 +38,14 @@ import {
   startEmbeddedGpu,
   stopEmbeddedGpu,
 } from '../utils/offlineTts';
+import {
+  CIT_DEFAULT_API_URL,
+  CitServerHealth,
+  CitVoiceStudioConfig,
+  checkCitVoiceStudioServer,
+  getCitVoiceStudioConfig,
+  setCitVoiceStudioConfig,
+} from '../utils/citVoiceStudio';
 
 interface SettingsPanelProps {
   currentUser: UserAccount | null;
@@ -122,6 +130,26 @@ export function SettingsPanel({
   const [embeddedGpu, setEmbeddedGpu] = useState<EmbeddedGpuEngineStatus | null>(null);
   const [webGpuInfo, setWebGpuInfo] = useState<BrowserWebGpuInfo | null>(null);
   const [checkingGpu, setCheckingGpu] = useState(false);
+  const [citConfig, setCitConfigState] = useState<CitVoiceStudioConfig>(() =>
+    getCitVoiceStudioConfig()
+  );
+  const [citHealth, setCitHealth] = useState<CitServerHealth | null>(null);
+  const [checkingCit, setCheckingCit] = useState(false);
+
+  const refreshCitHealth = async (force = true, customUrl?: string) => {
+    setCheckingCit(true);
+    try {
+      const h = await checkCitVoiceStudioServer({ force, customUrl });
+      setCitHealth(h);
+    } finally {
+      setCheckingCit(false);
+    }
+  };
+
+  const updateCitCfg = (patch: Partial<CitVoiceStudioConfig>) => {
+    const updated = setCitVoiceStudioConfig(patch);
+    setCitConfigState(updated);
+  };
 
   const refreshGpuHealth = async (force = true, customUrl?: string) => {
     setCheckingGpu(true);
@@ -142,6 +170,7 @@ export function SettingsPanel({
       .then((info) => setWebGpuInfo(info))
       .catch(() => {});
     void refreshGpuHealth(false);
+    void refreshCitHealth(false);
   }, []);
 
   // Tự động cập nhật tiến độ cài/khởi động GPU tích hợp trong app (mỗi 1.5s khi đang bật)
@@ -302,51 +331,65 @@ export function SettingsPanel({
                 <Mic className="w-4 h-4" />
               </span>
               <div>
-                <h3 className="text-sm font-bold text-[#0F172A]">Cài đặt Giọng đọc AI Offline</h3>
-                <p className="text-[11px] text-[#64748B]">Cấu hình giọng phát thanh, tốc độ và phát nối tiếp tức thì</p>
+                <h3 className="text-sm font-bold text-[#0F172A]">Cài đặt Giọng đọc CIT Voice Studio (VieNeu-TTS v3)</h3>
+                <p className="text-[11px] text-[#64748B]">
+                  Tích hợp mã nguồn mở CIT Voice Studio (Apache-2.0 · 27 giọng 3 miền Bắc - Trung - Nam + dự phòng AI Piper TTS Offline)
+                </p>
               </div>
             </div>
           </div>
 
           <div className="space-y-3.5">
             <div>
-              <label className="block text-xs font-semibold text-[#334155] mb-1.5">Giọng đọc mặc định</label>
+              <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                Giọng đọc mặc định (CIT Voice Studio · 27 giọng)
+              </label>
               <select
                 value={ttsVoice}
                 onChange={(e) => onTtsVoiceChange(e.target.value)}
                 className="w-full px-3 py-2 text-xs font-semibold rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] text-[#0F172A]"
               >
-                <optgroup label="Giọng Nữ miễn phí (5 giọng · Bắc / Trung / Nam)">
+                <optgroup label="Giọng nhân bản tích hợp sẵn">
+                  <option value="clone:my-cloned-voice">
+                    Giọng nhân bản của tôi{' '}
+                    {clonedVoices.some(
+                      (cv) =>
+                        (cv.referenceAudioBase64 && cv.referenceAudioBase64.length > 256) ||
+                        (cv.sampleAudioDataUrl && cv.sampleAudioDataUrl.length > 256)
+                    )
+                      ? '(Đã nạp mẫu)'
+                      : '(Chưa nạp mẫu)'}
+                  </option>
+                  {clonedVoices
+                    .filter((cv) => cv.id !== 'my-cloned-voice')
+                    .map((cv) => (
+                      <option key={cv.id} value={`clone:${cv.id}`}>
+                        [Nhân bản] {cv.name}
+                      </option>
+                    ))}
+                </optgroup>
+                <optgroup label="Giọng Nữ CIT Voice Studio (12 giọng · VieNeu-TTS v3 Bắc / Trung / Nam)">
                   {TTS_VOICES.filter((v) => v.gender === 'Nữ').map((v) => (
                     <option key={v.id} value={v.id}>
                       {v.label}
                     </option>
                   ))}
                 </optgroup>
-                <optgroup label="Giọng Nam miễn phí (5 giọng · Bắc / Trung / Nam)">
+                <optgroup label="Giọng Nam CIT Voice Studio (15 giọng · VieNeu-TTS v3 Bắc / Trung / Nam)">
                   {TTS_VOICES.filter((v) => v.gender === 'Nam').map((v) => (
                     <option key={v.id} value={v.id}>
                       {v.label}
                     </option>
                   ))}
                 </optgroup>
-                {clonedVoices.length > 0 && (
-                  <optgroup label="Giọng nhân bản của đơn vị">
-                    {clonedVoices.map((cv) => (
-                      <option key={cv.id} value={`clone:${cv.id}`}>
-                        [Nhân bản] {cv.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
               </select>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-semibold text-[#334155] mb-1.5">Chế độ tổng hợp</label>
+                <label className="block text-xs font-semibold text-[#334155] mb-1.5">Động cơ tổng hợp giọng</label>
                 <div className="px-3 py-2 rounded-xl bg-[#F0FDF9] border border-[#CCFBF1] text-xs font-bold text-[#0F766E]">
-                  Siêu nhanh · Tự chuyển Offline khi chậm/mất mạng
+                  CIT Voice Studio (VieNeu-TTS v3 Turbo · Dự phòng Piper Offline)
                 </div>
               </div>
 
@@ -394,6 +437,65 @@ export function SettingsPanel({
                   value={ttsPitch}
                   onChange={(e) => onTtsPitchChange(Number(e.target.value))}
                   className="w-full accent-[#9B1821]"
+                />
+              </div>
+            </div>
+
+            {/* Kết nối máy chủ API cục bộ CIT Voice Studio (http://127.0.0.1:8001) */}
+            <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 text-xs font-bold text-[#0F172A] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={citConfig.enabled}
+                    onChange={(e) => updateCitCfg({ enabled: e.target.checked })}
+                    className="w-4 h-4 accent-[#0F766E]"
+                  />
+                  <span>Kết nối API máy chủ CIT Voice Studio cục bộ</span>
+                </label>
+                <span
+                  className={`text-[11px] font-bold ${
+                    citHealth?.ready ? 'text-[#059669]' : 'text-[#64748B]'
+                  }`}
+                >
+                  {citHealth?.ready
+                    ? `Đã kết nối: ${citHealth.engine} (${citHealth.device.toUpperCase()})`
+                    : 'Đang dùng động cơ VieNeu-TTS v3 & Piper tích hợp sẵn'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={citConfig.url}
+                  onChange={(e) => updateCitCfg({ url: e.target.value })}
+                  placeholder={CIT_DEFAULT_API_URL}
+                  className="flex-1 min-w-[180px] px-3 py-1.5 text-xs font-mono rounded-lg border border-[#CBD5E1] bg-white text-[#0F172A]"
+                />
+                <button
+                  type="button"
+                  disabled={checkingCit}
+                  onClick={() => void refreshCitHealth(true, citConfig.url)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F172A] hover:bg-[#1E293B] text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingCit ? 'animate-spin' : ''}`} />
+                  <span>{checkingCit ? 'Đang kiểm tra...' : 'Kiểm tra CIT API'}</span>
+                </button>
+              </div>
+
+              <div>
+                <div className="flex justify-between text-[11px] font-semibold text-[#475569] mb-1">
+                  <span>Độ biểu cảm ngữ điệu (Temperature CIT)</span>
+                  <span className="font-mono tabular-nums text-[#0F766E]">{citConfig.temperature.toFixed(2)}</span>
+                </div>
+                <input
+                  type="range"
+                  min={0.1}
+                  max={1.5}
+                  step={0.05}
+                  value={citConfig.temperature}
+                  onChange={(e) => updateCitCfg({ temperature: Number(e.target.value) })}
+                  className="w-full accent-[#0F766E]"
                 />
               </div>
             </div>

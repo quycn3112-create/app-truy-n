@@ -2294,6 +2294,178 @@ const REAL_HUMAN_VI_VOICE_MAP = {
     baseRateDelta: 6,
   },
 
+  // === 15 GIỌNG BỔ SUNG CHÍNH THỨC TỪ CIT VOICE STUDIO (voices_v3_turbo.json · 25 giọng VieNeu-TTS v3 Turbo) ===
+  cit_trucly: {
+    gender: 'Nữ',
+    order: ['vieneu_gpu', 'viettel', 'bing', 'edge', 'google'],
+    vieneuVoice: 'Trúc Ly',
+    kaniVoice: '',
+    edgeVoice: 'vi-VN-HoaiMyNeural',
+    viettelVoice: 'hn-phuongtrang',
+    basePitchHz: 2,
+    baseRateDelta: 0,
+  },
+  cit_minhduc: {
+    gender: 'Nam',
+    order: ['vieneu_gpu', 'viettel', 'kani', 'bing', 'edge', 'google'],
+    vieneuVoice: 'Minh Đức',
+    kaniVoice: 'Khoa – Nam miền Bắc',
+    edgeVoice: 'vi-VN-NamMinhNeural',
+    viettelVoice: 'hn-tienquan',
+    basePitchHz: -2,
+    baseRateDelta: 0,
+  },
+  cit_minhtriet: {
+    gender: 'Nam',
+    order: ['vieneu_gpu', 'viettel', 'kani', 'bing', 'edge', 'google'],
+    vieneuVoice: 'Minh Triết',
+    kaniVoice: 'Hùng – Nam miền Nam',
+    edgeVoice: 'vi-VN-NamMinhNeural',
+    viettelVoice: 'hcm-minhquan',
+    basePitchHz: 0,
+    baseRateDelta: 1,
+  },
+  cit_quynhanh: {
+    gender: 'Nữ',
+    order: ['vieneu_gpu', 'viettel', 'bing', 'edge', 'google'],
+    vieneuVoice: 'Quỳnh Anh',
+    kaniVoice: '',
+    edgeVoice: 'vi-VN-HoaiMyNeural',
+    viettelVoice: 'hn-quynhanh',
+    basePitchHz: 1,
+    baseRateDelta: -2,
+  },
+  cit_ngoclinh: {
+    gender: 'Nữ',
+    order: ['vieneu_gpu', 'viettel', 'bing', 'edge', 'google'],
+    vieneuVoice: 'Ngọc Linh',
+    kaniVoice: '',
+    edgeVoice: 'vi-VN-HoaiMyNeural',
+    viettelVoice: 'hn-phuongtrang',
+    basePitchHz: 3,
+    baseRateDelta: -2,
+  },
+  cit_doantrang: {
+    gender: 'Nữ',
+    order: ['vieneu_gpu', 'viettel', 'bing', 'edge', 'google'],
+    vieneuVoice: 'Đoan Trang',
+    kaniVoice: '',
+    edgeVoice: 'vi-VN-HoaiMyNeural',
+    viettelVoice: 'hn-quynhanh',
+    basePitchHz: -1,
+    baseRateDelta: 0,
+  },
+  cit_thucdoan: {
+    gender: 'Nữ',
+    order: ['vieneu_gpu', 'viettel', 'kani', 'bing', 'edge', 'google'],
+    vieneuVoice: 'Thục Đoan',
+    kaniVoice: 'Trinh – Nữ miền Nam',
+    edgeVoice: 'vi-VN-HoaiMyNeural',
+    viettelVoice: 'hcm-diemmy',
+    basePitchHz: -2,
+    baseRateDelta: -3,
+  },
+  cit_myduyen: {
+    gender: 'Nữ',
+    order: ['vieneu_gpu', 'viettel', 'kani', 'bing', 'edge', 'google'],
+    vieneuVoice: 'Mỹ Duyên',
+    kaniVoice: 'Trinh – Nữ miền Nam',
+    edgeVoice: 'vi-VN-HoaiMyNeural',
+    viettelVoice: 'hcm-diemmy',
+    basePitchHz: 2,
+    baseRateDelta: -2,
+  },
+  cit_kimthanh: {
+    gender: 'Nữ',
+    order: ['vieneu_gpu', 'viettel', 'kani', 'bing', 'edge', 'google'],
+    vieneuVoice: 'Kim Thanh',
+    kaniVoice: 'Trinh – Nữ miền Nam',
+    edgeVoice: 'vi-VN-HoaiMyNeural',
+    viettelVoice: 'hcm-thuydung',
+    basePitchHz: 4,
+    baseRateDelta: 0,
+  },
+  cit_thientamduc: {
+    gender: 'Nam',
+    order: ['vieneu_gpu', 'viettel', 'kani', 'bing', 'edge', 'google'],
+    vieneuVoice: 'Thiền Tâm Đức',
+    kaniVoice: 'Khoa – Nam miền Bắc',
+    edgeVoice: 'vi-VN-NamMinhNeural',
+    viettelVoice: 'hn-namkhanh',
+    basePitchHz: -8,
+    baseRateDelta: -6,
+  },
+  cit_phamtuyen: {
+    gender: 'Nam',
+    order: ['vieneu_gpu', 'viettel', 'kani', 'bing', 'edge', 'google'],
+    vieneuVoice: 'Phạm Tuyên',
+    kaniVoice: 'Khoa – Nam miền Bắc',
+    edgeVoice: 'vi-VN-NamMinhNeural',
+    viettelVoice: 'hn-tienquan',
+    basePitchHz: -3,
+    baseRateDelta: 0,
+  },
+  cit_thaison: {
+    gender: 'Nam',
+    order: ['vieneu_gpu', 'viettel', 'kani', 'bing', 'edge', 'google'],
+    vieneuVoice: 'Thái Sơn',
+    kaniVoice: 'Hùng – Nam miền Nam',
+    edgeVoice: 'vi-VN-NamMinhNeural',
+    viettelVoice: 'hcm-minhquan',
+    basePitchHz: -4,
+    baseRateDelta: -3,
+  },
+  cit_xuanvinh: {
+    gender: 'Nam',
+    order: ['vieneu_gpu', 'viettel', 'kani', 'bing', 'edge', 'google'],
+    vieneuVoice: 'Xuân Vĩnh',
+    kaniVoice: 'Khoa – Nam miền Bắc',
+    edgeVoice: 'vi-VN-NamMinhNeural',
+    viettelVoice: 'hn-thanhtung',
+    basePitchHz: 1,
+    baseRateDelta: 1,
+  },
+  cit_thanhbinh: {
+    gender: 'Nam',
+    order: ['vieneu_gpu', 'viettel', 'kani', 'bing', 'edge', 'google'],
+    vieneuVoice: 'Thanh Bình',
+    kaniVoice: 'Khoa – Nam miền Bắc',
+    edgeVoice: 'vi-VN-NamMinhNeural',
+    viettelVoice: 'hn-namkhanh',
+    basePitchHz: -5,
+    baseRateDelta: -2,
+  },
+  cit_ductri: {
+    gender: 'Nam',
+    order: ['vieneu_gpu', 'viettel', 'kani', 'bing', 'edge', 'google'],
+    vieneuVoice: 'Đức Trí',
+    kaniVoice: 'Hùng – Nam miền Nam',
+    edgeVoice: 'vi-VN-NamMinhNeural',
+    viettelVoice: 'hcm-minhquan',
+    basePitchHz: -3,
+    baseRateDelta: -2,
+  },
+  cit_quoctuan: {
+    gender: 'Nam',
+    order: ['vieneu_gpu', 'viettel', 'kani', 'bing', 'edge', 'google'],
+    vieneuVoice: 'Quốc Tuấn',
+    kaniVoice: 'Khoa – Nam miền Bắc',
+    edgeVoice: 'vi-VN-NamMinhNeural',
+    viettelVoice: 'hn-tienquan',
+    basePitchHz: 0,
+    baseRateDelta: 2,
+  },
+  cit_adam: {
+    gender: 'Nam',
+    order: ['vieneu_gpu', 'viettel', 'kani', 'bing', 'edge', 'google'],
+    vieneuVoice: 'Adam',
+    kaniVoice: 'Hùng – Nam miền Nam',
+    edgeVoice: 'vi-VN-NamMinhNeural',
+    viettelVoice: 'hcm-minhquan',
+    basePitchHz: 2,
+    baseRateDelta: 2,
+  },
+
   // === TƯƠNG THÍCH NGƯỢC CÁC ID CŨ ===
   vi_25h_female: {
     gender: 'Nữ',
@@ -2543,77 +2715,101 @@ async function synthesizeFreeNeuralVietnamese({
     return winner;
   }
 
-  // 2. GIỌNG NGƯỜI THẬT 3 MIỀN CHUẨN PHÁT THANH (KHÔNG DÙNG GIỌNG GOOGLE/BING LÀM MẶC ĐỊNH!)
-  // Tầng 1 (ƯU TIÊN #1): Viettel AI 3 miền (~0.4–0.9s, 10 giọng người thật khác biệt rõ rệt Bắc/Trung/Nam)
-  if (profile.viettelVoice && Date.now() >= viettelCooldownUntil) {
+  // 2. GIỌNG NGƯỜI THẬT 3 MIỀN CHUẨN CIT VOICE STUDIO (Đua song song siêu tốc: VieNeu-TTS v3 GPU <= 2.2s vs Viettel AI ~0.5s)
+  const canTryVieNeuGpu =
+    Boolean(profile.vieneuVoice) &&
+    VIENEU_SPACES.some((s) => s.isZeroGpu && Date.now() >= s.cooldownUntil);
+  const canTryViettel = Boolean(profile.viettelVoice) && Date.now() >= viettelCooldownUntil;
+
+  if (canTryVieNeuGpu || canTryViettel) {
+    const vieNeuPromise = canTryVieNeuGpu
+      ? synthesizeVieNeuGpuOnlyWav({
+          text,
+          voiceName: profile.vieneuVoice,
+        })
+          .then(async (vn) => {
+            const encoded = await compressWavBufferToMp3(vn.wavBuffer, vn.sampleRate || 24000, 96, speed);
+            return {
+              audioBase64: encoded.buffer.toString('base64'),
+              mimeType: encoded.mimeType,
+              engine: `cit-vieneu-v3-${vn.spaceId}`,
+              engineLabel: `CIT Voice Studio (VieNeu-TTS v3) · ${profile.vieneuVoice}`,
+              sampleRate: encoded.sampleRate,
+              clonedReal: false,
+              speedApplied: Boolean(encoded.speedApplied),
+            };
+          })
+          .catch(() => null)
+      : Promise.resolve(null);
+
+    const viettelPromise = canTryViettel
+      ? synthesizeViettelAiMp3(text, profile.viettelVoice, speed)
+          .then((mp3Buf) => ({
+            audioBase64: mp3Buf.toString('base64'),
+            mimeType: 'audio/mpeg',
+            engine: `viettel-${profile.viettelVoice}`,
+            engineLabel: `CIT Studio (Nhanh 3 miền) · ${profile.vieneuVoice || profile.viettelVoice}`,
+            sampleRate: 24000,
+            clonedReal: false,
+            speedApplied: true,
+          }))
+          .catch(() => null)
+      : Promise.resolve(null);
+
+    // Nếu có cả 2 nhánh: cho VieNeu GPU tối đa 2.2s để thắng; quá 2.2s lấy ngay Viettel AI (đã xong trong ~0.5s) để không bao giờ chờ lâu!
+    if (canTryVieNeuGpu && canTryViettel) {
+      const fastBudget = new Promise((resolve) => setTimeout(() => resolve('TIMEOUT'), 2200));
+      const vieNeuOrBudget = await Promise.race([vieNeuPromise, fastBudget]);
+      if (vieNeuOrBudget && vieNeuOrBudget !== 'TIMEOUT') {
+        setCachedTtsResult(cacheKey, vieNeuOrBudget);
+        return vieNeuOrBudget;
+      }
+      const viettelOut = await viettelPromise;
+      if (viettelOut) {
+        setCachedTtsResult(cacheKey, viettelOut);
+        return viettelOut;
+      }
+      const lateVieNeu = await vieNeuPromise;
+      if (lateVieNeu) {
+        setCachedTtsResult(cacheKey, lateVieNeu);
+        return lateVieNeu;
+      }
+    } else if (canTryViettel) {
+      const viettelOut = await viettelPromise;
+      if (viettelOut) {
+        setCachedTtsResult(cacheKey, viettelOut);
+        return viettelOut;
+      }
+    } else if (canTryVieNeuGpu) {
+      const fastBudget = new Promise((resolve) => setTimeout(() => resolve('TIMEOUT'), 3500));
+      const vieNeuOrBudget = await Promise.race([vieNeuPromise, fastBudget]);
+      if (vieNeuOrBudget && vieNeuOrBudget !== 'TIMEOUT') {
+        setCachedTtsResult(cacheKey, vieNeuOrBudget);
+        return vieNeuOrBudget;
+      }
+    }
+  }
+
+  if (profile.kaniVoice && Date.now() >= kaniCooldownUntil) {
     try {
-      const mp3Buf = await synthesizeViettelAiMp3(text, profile.viettelVoice, speed);
+      const kn = await synthesizeKaniTtsWav({
+        text,
+        speakerLabel: profile.kaniVoice,
+      });
+      const encoded = await compressWavBufferToMp3(kn.wavBuffer, kn.sampleRate || 24000, 96, speed);
       const out = {
-        audioBase64: mp3Buf.toString('base64'),
-        mimeType: 'audio/mpeg',
-        engine: `viettel-${profile.viettelVoice}`,
-        engineLabel: `Viettel AI · ${profile.vieneuVoice || profile.viettelVoice}`,
-        sampleRate: 24000,
+        audioBase64: encoded.buffer.toString('base64'),
+        mimeType: encoded.mimeType,
+        engine: 'kani-tts-vie-gpu',
+        engineLabel: `CIT Studio (Kani AI) · ${profile.vieneuVoice || profile.kaniVoice.split('–')[0].trim()}`,
+        sampleRate: encoded.sampleRate,
         clonedReal: false,
-        speedApplied: true,
+        speedApplied: Boolean(encoded.speedApplied),
       };
       setCachedTtsResult(cacheKey, out);
       return out;
     } catch {
-      // Chuyển sang tầng giọng người thật GPU bên dưới
-    }
-  }
-
-  // Tầng 2 (Khi Viettel AI tạm hết lượt khách): Đua song song VieNeu-TTS v3 Turbo GPU + Kani-TTS-Vie GPU
-  // -> Trả về giọng người thật phòng thu tự nhiên (KHÔNG phải giọng Google/Bing!)
-  const studioGpuTasks = [];
-  if (profile.vieneuVoice) {
-    studioGpuTasks.push(
-      synthesizeVieNeuGpuOnlyWav({
-        text,
-        voiceName: profile.vieneuVoice,
-      }).then(async (vn) => {
-        const encoded = await compressWavBufferToMp3(vn.wavBuffer, vn.sampleRate || 24000, 96, speed);
-        return {
-          audioBase64: encoded.buffer.toString('base64'),
-          mimeType: encoded.mimeType,
-          engine: `vieneu-v3-${vn.spaceId}`,
-          engineLabel: `VieNeu Studio · ${profile.vieneuVoice}`,
-          sampleRate: encoded.sampleRate,
-          clonedReal: false,
-          speedApplied: Boolean(encoded.speedApplied),
-        };
-      })
-    );
-  }
-  if (profile.kaniVoice && Date.now() >= kaniCooldownUntil) {
-    studioGpuTasks.push(
-      synthesizeKaniTtsWav({
-        text,
-        speakerLabel: profile.kaniVoice,
-      }).then(async (kn) => {
-        const encoded = await compressWavBufferToMp3(kn.wavBuffer, kn.sampleRate || 24000, 96, speed);
-        return {
-          audioBase64: encoded.buffer.toString('base64'),
-          mimeType: encoded.mimeType,
-          engine: 'kani-tts-vie-gpu',
-          engineLabel: `Kani AI · ${profile.kaniVoice.split('–')[0].trim()}`,
-          sampleRate: encoded.sampleRate,
-          clonedReal: false,
-          speedApplied: Boolean(encoded.speedApplied),
-        };
-      })
-    );
-  }
-
-  if (studioGpuTasks.length > 0) {
-    studioGpuTasks.forEach((p) => p.catch(() => {}));
-    try {
-      const winner = await Promise.any(studioGpuTasks);
-      setCachedTtsResult(cacheKey, winner);
-      return winner;
-    } catch {
-      // Cả Viettel AI, VieNeu GPU & Kani GPU đang bận -> rơi sang tầng dự phòng nhanh Edge/Bing
+      // fallback Edge/Bing
     }
   }
 

@@ -35,6 +35,7 @@ const REMOTE_ASSETS = [
     minBytes: 1_000,
     urls: [
       'https://huggingface.co/diffusionstudio/piper-voices/resolve/main/vi/vi_VN/vivos/x_low/vi_VN-vivos-x_low.onnx.json',
+      'https://huggingface.co/rhasspy/piper-voices/resolve/main/vi/vi_VN/vivos/x_low/vi_VN-vivos-x_low.onnx.json',
     ],
   },
   {
@@ -42,6 +43,23 @@ const REMOTE_ASSETS = [
     minBytes: 10_000_000,
     urls: [
       'https://huggingface.co/diffusionstudio/piper-voices/resolve/main/vi/vi_VN/vivos/x_low/vi_VN-vivos-x_low.onnx',
+      'https://huggingface.co/rhasspy/piper-voices/resolve/main/vi/vi_VN/vivos/x_low/vi_VN-vivos-x_low.onnx',
+    ],
+  },
+  {
+    dest: path.join(VOICES_DIR, 'vi_VN-vais1000-medium.onnx.json'),
+    minBytes: 1_000,
+    urls: [
+      'https://huggingface.co/diffusionstudio/piper-voices/resolve/main/vi/vi_VN/vais1000/medium/vi_VN-vais1000-medium.onnx.json',
+      'https://huggingface.co/rhasspy/piper-voices/resolve/main/vi/vi_VN/vais1000/medium/vi_VN-vais1000-medium.onnx.json',
+    ],
+  },
+  {
+    dest: path.join(VOICES_DIR, 'vi_VN-vais1000-medium.onnx'),
+    minBytes: 30_000_000,
+    urls: [
+      'https://huggingface.co/diffusionstudio/piper-voices/resolve/main/vi/vi_VN/vais1000/medium/vi_VN-vais1000-medium.onnx',
+      'https://huggingface.co/rhasspy/piper-voices/resolve/main/vi/vi_VN/vais1000/medium/vi_VN-vais1000-medium.onnx',
     ],
   },
 ];

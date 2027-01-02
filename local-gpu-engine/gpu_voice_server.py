@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Bo tang toc GPU cuc bo cho Tro Ly Truyen Thanh (Ho tro CA card tich hop & card roi)
-===================================================================================
-- Card roi NVIDIA (RTX/GTX): uu tien CUDAExecutionProvider (hoac DirectML)
-- Card tich hop & card roi AMD / Intel (Intel UHD, Iris Xe, Arc, AMD Radeon iGPU/RX):
-  chay qua DirectML (DmlExecutionProvider) tren Windows 10/11 (DirectX 12)
+Động cơ giọng nói CIT Voice Studio / VieNeu-TTS v3 Turbo tích hợp GPU cục bộ
+============================================================================
+Tích hợp mã nguồn mở CIT Voice Studio (https://github.com/Cuongyd196/cit-voice-studio, Apache-2.0):
+- Hỗ trợ 25 giọng tiếng Việt 3 miền Bắc - Trung - Nam (48kHz) + Nhân bản giọng thật Zero-Shot 3-5s
+- Hỗ trợ đầy đủ thẻ ngắt nghỉ [nghỉ 1s], [nghỉ 0.5s], [pause 2s] và API tương thích CIT (/voices, /api/tts/generate)
+- Card rời NVIDIA (RTX/GTX): ưu tiên CUDAExecutionProvider (hoặc DirectML)
+- Card tích hợp & card rời AMD / Intel (Intel UHD, Iris Xe, Arc, AMD Radeon iGPU/RX):
+  chạy qua DirectML (DmlExecutionProvider) trên Windows 10/11 (DirectX 12)
 - macOS Apple Silicon (M1/M2/M3/M4): CoreMLExecutionProvider
-- Du phong an toan: CPUExecutionProvider da luong
-
-100% ONNX Runtime (khong can PyTorch nang 3GB). Tu dong tai ma nguon `vncore`
-va mo hinh `nam194/VieNeu-TTS-v3-Turbo` (48kHz, ho tro nhan ban giong that Zero-Shot).
+- Dự phòng an toàn: CPUExecutionProvider đa luồng
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -37,16 +38,52 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
-logger = logging.getLogger("local-gpu-tts")
+logger = logging.getLogger("cit-local-gpu-tts")
 
 BASE_DIR = Path(__file__).resolve().parent
 RUNTIME_CORE_DIR = BASE_DIR / "runtime_core"
 REF_CACHE_DIR = BASE_DIR / ".ref_cache"
 REF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-MODEL_REPO = os.getenv("VIENEU_MODEL_REPO", "nam194/VieNeu-TTS-v3-Turbo")
+# Ưu tiên mô hình VieNeu-TTS-v3-Turbo d3 từ CIT Voice Studio (CER 9.4%), dự phòng pnnbao-ump/nam194
+MODEL_REPO = os.getenv("VIENEU_MODEL_REPO", "cuongyd196/VieNeu-TTS-v3-Turbo-d3")
+FALLBACK_MODEL_REPO = os.getenv("VIENEU_FALLBACK_MODEL_REPO", "nam194/VieNeu-TTS-v3-Turbo")
 SPACE_REPO = os.getenv("VIENEU_SPACE_REPO", "nam194/VieNeu-TTS-v3-Turbo")
 HF_TOKEN = os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACE_TOKEN") or None
+
+# Bộ tách thẻ ngắt nghỉ chuẩn CIT Voice Studio (src/vieneu_utils/pause_tags.py - Apache-2.0)
+_CIT_PAUSE_TAG_RE = re.compile(r"\[\s*(?:nghỉ|nghi|pause)(?![^\W\d_])([^\]]*)\]", re.IGNORECASE)
+_CIT_PAUSE_ARG_RE = re.compile(r"^\s*(\d+(?:[.,]\d+)?)\s*(ms|s|giây|giay|sec|seconds?)?\s*$", re.IGNORECASE)
+
+
+def cit_split_pauses(text: str) -> list[tuple[str, float]]:
+    out: list[tuple[str, float]] = []
+    pos = 0
+    for m in _CIT_PAUSE_TAG_RE.finditer(text):
+        seg = text[pos:m.start()].strip()
+        arg = (m.group(1) or "").strip()
+        if not arg:
+            pause = 1.0
+        else:
+            am = _CIT_PAUSE_ARG_RE.match(arg)
+            if not am:
+                pause = 0.0
+            else:
+                val = float(am.group(1).replace(",", "."))
+                if (am.group(2) or "").lower() == "ms":
+                    val /= 1000.0
+                pause = min(max(val, 0.0), 10.0)
+        if not seg and out:
+            prev_seg, prev_pause = out[-1]
+            out[-1] = (prev_seg, prev_pause + pause)
+        else:
+            out.append((seg, pause))
+        pos = m.end()
+    tail = text[pos:].strip()
+    if tail or not out:
+        out.append((tail, 0.0))
+    return out
+
 
 # ============================================================================
 # 1. PHAT HIEN GPU TICH HOP & CARD ROI TREN MAY TINH
@@ -380,16 +417,28 @@ class LocalGpuTtsEngine:
             ensure_vncore_ready()
             from vncore import Vieneu
 
-            logger.info("Dang nap mo hinh VieNeu-TTS v3 Turbo ONNX (%s)...", MODEL_REPO)
-            self.tts = Vieneu(
-                mode="v3turbo",
-                backbone_repo=MODEL_REPO,
-                backend="onnx",
-                device="cpu",  # Patch InferenceSession da tu dong chen GPU provider!
-                precision="fp32",
-                threads=max(2, min(8, os.cpu_count() or 4)),
-                hf_token=HF_TOKEN,
-            )
+            logger.info("Dang nap mo hinh CIT Voice Studio VieNeu-TTS v3 Turbo (%s)...", MODEL_REPO)
+            try:
+                self.tts = Vieneu(
+                    mode="v3turbo",
+                    backbone_repo=MODEL_REPO,
+                    backend="onnx",
+                    device="cpu",  # Patch InferenceSession da tu dong chen GPU provider!
+                    precision="fp32",
+                    threads=max(2, min(8, os.cpu_count() or 4)),
+                    hf_token=HF_TOKEN,
+                )
+            except Exception as d3_err:
+                logger.warning("Chuyen sang mo hinh du phong %s (%s)", FALLBACK_MODEL_REPO, d3_err)
+                self.tts = Vieneu(
+                    mode="v3turbo",
+                    backbone_repo=FALLBACK_MODEL_REPO,
+                    backend="onnx",
+                    device="cpu",
+                    precision="fp32",
+                    threads=max(2, min(8, os.cpu_count() or 4)),
+                    hf_token=HF_TOKEN,
+                )
             self.sample_rate = int(getattr(self.tts, "sample_rate", 48000) or 48000)
             self._build_preset_voice_map()
 
@@ -445,19 +494,40 @@ class LocalGpuTtsEngine:
 
     def _resolve_preset_voice(self, voice_id: str, gender: str) -> str | None:
         preferred_names = {
-            "vi_vais_female": ["Ngọc Huyền", "Mai Anh", "Tuyên", "Bình"],
-            "vi_vieneu_ngochuyen": ["Ngọc Huyền", "Tuyên"],
-            "vi_viettel_maingoc": ["Mai Ngọc", "Ly", "Ngọc Huyền"],
-            "vi_vieneu_ngoctran": ["Ngọc Trân", "Đoan", "Tuyên"],
-            "vi_vieneu_thuydung": ["Thùy Dung", "Ly", "Tuyên"],
-            "vi_vivos_male_clear": ["Hải Đăng", "Bình", "Vĩnh"],
-            "vi_vieneu_thienminh": ["Thiện Minh", "Vĩnh", "Bình"],
-            "vi_vieneu_quangson": ["Quang Sơn", "Bình", "Vĩnh"],
-            "vi_vivos_male_deep": ["Minh Quân", "Vĩnh", "Bình"],
-            "vi_vivos_male_command": ["Quốc Việt", "Bình", "Vĩnh"],
+            "vi_vais_female": ["Mai Anh", "Ngọc Huyền", "Trúc Ly"],
+            "vi_vieneu_ngochuyen": ["Ngọc Huyền", "Mai Anh"],
+            "vi_viettel_maingoc": ["Trúc Ly", "Ngọc Trân", "Mai Anh"],
+            "vi_vieneu_ngoctran": ["Ngọc Trân", "Thùy Dung"],
+            "vi_vieneu_thuydung": ["Thùy Dung", "Ngọc Trân"],
+            "vi_vivos_male_clear": ["Hải Đăng", "Minh Đức", "Quốc Tuấn"],
+            "vi_vieneu_thienminh": ["Thiện Minh", "Thiền Tâm Đức", "Hải Đăng"],
+            "vi_vieneu_quangson": ["Quang Sơn", "Thái Sơn", "Hải Đăng"],
+            "vi_vivos_male_deep": ["Minh Triết", "Thái Sơn", "Hải Đăng"],
+            "vi_vivos_male_command": ["Minh Đức", "Quốc Tuấn", "Hải Đăng"],
+            "cit_trucly": ["Trúc Ly", "Mai Anh"],
+            "cit_minhduc": ["Minh Đức", "Hải Đăng"],
+            "cit_minhtriet": ["Minh Triết", "Quang Sơn"],
+            "cit_quynhanh": ["Quỳnh Anh", "Mai Anh"],
+            "cit_ngoclinh": ["Ngọc Linh", "Ngọc Huyền"],
+            "cit_doantrang": ["Đoan Trang", "Mai Anh"],
+            "cit_thucdoan": ["Thục Đoan", "Thùy Dung"],
+            "cit_myduyen": ["Mỹ Duyên", "Thùy Dung"],
+            "cit_kimthanh": ["Kim Thanh", "Thùy Dung"],
+            "cit_thientamduc": ["Thiền Tâm Đức", "Thiện Minh"],
+            "cit_phamtuyen": ["Phạm Tuyên", "Hải Đăng"],
+            "cit_thaison": ["Thái Sơn", "Minh Triết"],
+            "cit_xuanvinh": ["Xuân Vĩnh", "Hải Đăng"],
+            "cit_thanhbinh": ["Thanh Bình", "Thiện Minh"],
+            "cit_ductri": ["Đức Trí", "Minh Triết"],
+            "cit_quoctuan": ["Quốc Tuấn", "Hải Đăng"],
+            "cit_adam": ["Adam", "Minh Triết"],
         }
         resolver = getattr(self.tts, "resolve_voice_name", None)
         if callable(resolver):
+            # Neu nguoi dung truyen truc tiep ten giong CIT Voice Studio (VD: "Hải Đăng", "Mai Anh", ...)
+            direct = resolver(voice_id)
+            if direct:
+                return str(direct)
             for candidate in preferred_names.get(voice_id, []):
                 found = resolver(candidate)
                 if found:
@@ -544,27 +614,38 @@ class LocalGpuTtsEngine:
             else:
                 raise ValueError("Thieu mau giong goc de nhan ban.")
 
-        segmented = segment_vi_text(text)
+        temperature = max(0.1, min(1.5, float(payload.get("temperature") or 0.75)))
+        pause_segments = cit_split_pauses(text)
         t0 = time.perf_counter()
 
+        wav_parts: list[Any] = []
         with self.infer_lock:
             infer_kwargs = dict(
-                temperature=0.75,
+                temperature=temperature,
                 top_k=50,
                 top_p=0.95,
                 repetition_penalty=1.08,
                 max_new_frames=1024,
                 max_chars=260,
             )
-            if ref_path is not None:
-                wav = self.tts.infer(segmented, ref_audio=str(ref_path), **infer_kwargs)
-            else:
-                preset = self._resolve_preset_voice(voice_id, gender)
-                wav = self.tts.infer(segmented, voice=preset, **infer_kwargs)
+            preset = None if ref_path is not None else self._resolve_preset_voice(voice_id, gender)
+            for seg_text, pause_sec in pause_segments:
+                if seg_text:
+                    segmented = segment_vi_text(seg_text)
+                    if ref_path is not None:
+                        part = self.tts.infer(segmented, ref_audio=str(ref_path), **infer_kwargs)
+                    else:
+                        part = self.tts.infer(segmented, voice=preset, **infer_kwargs)
+                    part_arr = np.asarray(part, dtype=np.float32)
+                    if part_arr.ndim > 1:
+                        part_arr = part_arr.mean(axis=-1)
+                    wav_parts.append(part_arr)
+                if pause_sec > 0:
+                    silence_len = int(round(pause_sec * self.sample_rate))
+                    if silence_len > 0:
+                        wav_parts.append(np.zeros(silence_len, dtype=np.float32))
 
-        wav_arr = np.asarray(wav, dtype=np.float32)
-        if wav_arr.ndim > 1:
-            wav_arr = wav_arr.mean(axis=-1)
+        wav_arr = np.concatenate(wav_parts) if wav_parts else np.zeros(int(self.sample_rate * 0.1), dtype=np.float32)
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
@@ -612,9 +693,10 @@ class LocalGpuTtsEngine:
 
         return {
             "audioBase64": base64.b64encode(audio_bytes).decode("ascii"),
+            "audioBytes": audio_bytes,
             "mimeType": mime_type,
-            "engine": "local-gpu-vieneu",
-            "engineLabel": f"GPU May tinh ({self.gpu_label} · {self.backend_label})",
+            "engine": "cit-local-gpu-vieneu",
+            "engineLabel": f"CIT Voice Studio GPU ({self.gpu_label} · {self.backend_label})",
             "sampleRate": self.sample_rate,
             "clonedReal": bool(ref_path is not None),
             "speedApplied": speed_applied,
@@ -662,17 +744,32 @@ class GpuVoiceHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
+                    "status": "ok" if ENGINE.ready else ("loading" if ENGINE.loading else "error"),
                     "ready": ENGINE.ready,
                     "loading": ENGINE.loading,
                     "error": ENGINE.load_error,
+                    "engine": "CIT Voice Studio · VieNeu-TTS v3 Turbo",
                     "backend": ENGINE.backend_label,
                     "gpuName": ENGINE.gpu_label,
+                    "device": ENGINE.gpu_label,
                     "activeProviders": sorted(ACTIVE_PROVIDERS_SEEN),
                     "gpus": DETECTED_GPUS,
                     "sampleRate": ENGINE.sample_rate,
+                    "sample_rate": ENGINE.sample_rate,
                     "supportsCloning": True,
+                    "supports_cloning": True,
                 },
             )
+            return
+        if self.path.startswith("/voices"):
+            voices_out: list[dict[str, Any]] = []
+            try:
+                if ENGINE.ready and ENGINE.tts is not None:
+                    for label, vid in (ENGINE.tts.list_preset_voices() or []):
+                        voices_out.append({"id": str(vid), "name": str(label)})
+            except Exception:
+                pass
+            self._send_json(200, {"voices": voices_out})
             return
         self._send_json(404, {"error": "Not found"})
 
@@ -702,9 +799,34 @@ class GpuVoiceHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"warmed": False, "error": str(err)})
             return
 
+        # Endpoint tuong thich 100% voi API cong khai CIT Voice Studio (POST /api/tts/generate)
+        if self.path.startswith("/api/tts/generate"):
+            try:
+                mapped_payload = {
+                    "text": payload.get("text") or "",
+                    "voiceId": payload.get("voice_id") or payload.get("voiceId") or "Hải Đăng",
+                    "speed": payload.get("speed") or 1.0,
+                    "temperature": payload.get("temperature") or 0.75,
+                    "isClonedVoice": False,
+                }
+                result = ENGINE.synthesize(mapped_payload)
+                raw_audio: bytes = result.pop("audioBytes", b"")
+                self.send_response(200)
+                self._send_cors_headers()
+                self.send_header("Content-Type", str(result.get("mimeType") or "audio/mpeg"))
+                self.send_header("Content-Length", str(len(raw_audio)))
+                self.send_header("X-Sample-Rate", str(result.get("sampleRate") or 48000))
+                self.send_header("X-AI-Generated", "true")
+                self.end_headers()
+                self.wfile.write(raw_audio)
+            except Exception as err:
+                self._send_json(502, {"error": str(err)})
+            return
+
         if self.path.startswith("/api/tts/neural") or self.path.startswith("/api/tts/clone"):
             try:
                 result = ENGINE.synthesize(payload)
+                result.pop("audioBytes", None)
                 self._send_json(200, result)
             except Exception as err:
                 if getattr(err, "code", None) == "REF_CACHE_MISS":
