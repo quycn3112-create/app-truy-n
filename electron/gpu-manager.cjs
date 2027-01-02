@@ -37,7 +37,7 @@ function execFileText(bin, args, timeoutMs = 4000) {
   });
 }
 
-function httpGetJson(urlStr, timeoutMs = 1200) {
+function httpGetJson(urlStr, timeoutMs = 3500) {
   return new Promise((resolve) => {
     try {
       const req = http.get(urlStr, { timeout: timeoutMs }, (res) => {

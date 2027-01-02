@@ -584,11 +584,12 @@ function createEmbeddedStaticServer() {
             };
             const mgr = getGpuManager();
             let result = null;
-            const localReady =
-              mgr.isReady() ||
-              (ttsInput.isClonedVoice && (await mgr.waitUntilReady(65000)));
+            const localReady = mgr.isReady() || (await mgr.waitUntilReady(65000));
             if (localReady) {
               result = await mgr.trySynthesizeViaLocalGpu(ttsInput);
+              if (!result && (await mgr.waitUntilReady(15000))) {
+                result = await mgr.trySynthesizeViaLocalGpu(ttsInput);
+              }
             }
             if (!result) {
               result = await synthesizeFreeNeuralVietnamese(ttsInput);

@@ -620,10 +620,12 @@ async function startServer() {
 
       let result = null;
       const localReady =
-        embeddedGpuManager.isReady() ||
-        (ttsInput.isClonedVoice && (await embeddedGpuManager.waitUntilReady(65000)));
+        embeddedGpuManager.isReady() || (await embeddedGpuManager.waitUntilReady(65000));
       if (localReady) {
         result = await embeddedGpuManager.trySynthesizeViaLocalGpu(ttsInput);
+        if (!result && (await embeddedGpuManager.waitUntilReady(15000))) {
+          result = await embeddedGpuManager.trySynthesizeViaLocalGpu(ttsInput);
+        }
       }
       if (!result) {
         result = await synthesizeFreeNeuralVietnamese(ttsInput);

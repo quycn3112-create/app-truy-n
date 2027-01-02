@@ -2860,17 +2860,34 @@ async function synthesizeFreeNeuralVietnamese({
     }
   }
 
-  const mp3Buf = await synthesizeGoogleNeuralViMp3(text);
-  const fallbackOut = {
-    audioBase64: mp3Buf.toString('base64'),
-    mimeType: 'audio/mpeg',
-    engine: 'google-native-vi',
-    engineLabel: 'Dự phòng · Tiếng Việt chuẩn',
-    sampleRate: 24000,
-    clonedReal: false,
-  };
-  setCachedTtsResult(cacheKey, fallbackOut);
-  return fallbackOut;
+  // Tuyệt đối KHÔNG rơi xuống giọng chị Google Translate!
+  // Thử dự phòng cuối cùng bằng VieNeu-TTS v3 ONNX CPU (đúng giọng người thật Việt Nam) trước khi báo bận.
+  if (profile.vieneuVoice) {
+    try {
+      const vnCpu = await synthesizeVieNeuTtsWav({
+        text,
+        voiceName: profile.vieneuVoice,
+      });
+      const encoded = await compressWavBufferToMp3(vnCpu.wavBuffer, vnCpu.sampleRate || 24000, 96, speed);
+      const out = {
+        audioBase64: encoded.buffer.toString('base64'),
+        mimeType: encoded.mimeType,
+        engine: `cit-vieneu-v3-${vnCpu.spaceId}`,
+        engineLabel: `CIT Voice Studio (VieNeu-TTS v3) · ${profile.vieneuVoice}`,
+        sampleRate: encoded.sampleRate,
+        clonedReal: false,
+        speedApplied: Boolean(encoded.speedApplied),
+      };
+      setCachedTtsResult(cacheKey, out);
+      return out;
+    } catch {
+      // ignore and throw clear error below
+    }
+  }
+
+  throw new Error(
+    'Động cơ giọng đọc CIT Voice Studio đang khởi động hoặc tạm bận. Vui lòng đợi vài giây rồi thử lại.'
+  );
 }
 
 module.exports = {
